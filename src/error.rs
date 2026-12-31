@@ -70,11 +70,11 @@ pub enum LanceDedupError {
         detail: String,
     },
 
-    /// Underlying filesystem or receipt I/O failure.
+    /// Underlying filesystem I/O failure.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// JSON serialization or deserialization failure (index metadata or selection-view receipt).
+    /// JSON serialization or deserialization failure.
     #[error("json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
 

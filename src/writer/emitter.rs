@@ -1,6 +1,5 @@
 //! Non-destructive `_rowaddr`-aligned Arrow `RecordBatch` streaming and Lance column emission,
-//! with optional branch isolation, conflict protection, and zero-copy selection-view
-//! materialization.
+//! with optional branch isolation and conflict protection.
 
 use std::sync::Arc;
 
@@ -15,7 +14,6 @@ use lance_core::ROW_ADDR;
 
 use crate::config::{ColumnConflictPolicy, OutputColumnConfig};
 use crate::error::{LanceDedupError, Result};
-use crate::writer::selection_view::{write_selection_view, SelectionViewResult};
 
 /// Default batch size emitted by [`DecisionBatchReader`].
 pub const DEFAULT_EMIT_BATCH_ROWS: usize = 65_536;
@@ -80,8 +78,6 @@ pub struct EmitResult {
     pub duplicate_rows: u64,
     /// Columns written or updated on the target dataset.
     pub written_columns: Vec<String>,
-    /// Accompanying zero-copy selection view output when `selection_view_uri` was configured.
-    pub selection_view: Option<SelectionViewResult>,
 }
 
 /// Streaming Arrow [`RecordBatchReader`] emitting `_rowaddr`-aligned deduplication decision
@@ -283,12 +279,10 @@ pub async fn build_decision_batch_reader(
 /// existing text or payload data files.
 ///
 /// - Enforces [`ColumnConflictPolicy::Fail`] before mutating the dataset.
-/// - Supports optional audit columns (`cluster_id_column`, `duplicate_of_column`), monotonic
-///   narrowing of `hygiene_pass_column` (`hygiene_pass &= selected`), and optional zero-copy
-///   selection-view materialization.
+/// - Supports optional audit columns (`cluster_id_column`, `duplicate_of_column`) and monotonic
+///   narrowing of `hygiene_pass_column` (`hygiene_pass &= selected`).
 pub async fn emit_dedup_columns(
     dataset: &mut Dataset,
-    text_column: &str,
     decisions: &[DedupDecision],
     output: &OutputColumnConfig,
 ) -> Result<EmitResult> {
@@ -340,7 +334,7 @@ pub async fn emit_dedup_columns(
     let reader = DecisionBatchReader {
         schema: DecisionBatchReader::output_schema(output),
         live_fragments,
-        decisions: sorted_decisions.clone(),
+        decisions: sorted_decisions,
         decision_cursor: 0,
         hygiene_values,
         hygiene_cursor: 0,
@@ -378,12 +372,6 @@ pub async fn emit_dedup_columns(
     // Non-destructive column evolution joined on physical `_rowaddr` (never rewrites text files).
     target.merge(reader, ROW_ADDR, ROW_ADDR).await?;
 
-    let selection_view = if let Some(ref view_uri) = output.selection_view_uri {
-        Some(write_selection_view(target, text_column, &sorted_decisions, view_uri).await?)
-    } else {
-        None
-    };
-
     let written_columns = output
         .all_target_columns()
         .into_iter()
@@ -397,7 +385,6 @@ pub async fn emit_dedup_columns(
         selected_rows,
         duplicate_rows,
         written_columns,
-        selection_view,
     })
 }
 

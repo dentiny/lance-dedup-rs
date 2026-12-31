@@ -29,6 +29,6 @@ pub use index::{
     FetchedSignatures, LiveRowMask, LocatedMinHashIndex, MinHashSegment, DEFAULT_BAND_BATCH_ROWS,
 };
 pub use writer::{
-    build_decision_batch_reader, emit_dedup_columns, write_selection_view, DecisionBatchReader,
-    EmitResult, SelectionViewReceipt, SelectionViewResult, DEFAULT_EMIT_BATCH_ROWS,
+    build_decision_batch_reader, emit_dedup_columns, DecisionBatchReader, EmitResult,
+    DEFAULT_EMIT_BATCH_ROWS,
 };

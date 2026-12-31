@@ -1,11 +1,11 @@
 //! Integration tests for non-destructive column emission, branch isolation, column conflict
-//! protection, streaming Arrow `RecordBatchReader`, and zero-copy selection views.
+//! protection, deleted-row alignment, and streaming Arrow `RecordBatchReader`.
 
 use std::sync::Arc;
 
 use lance::dataset::{WriteMode, WriteParams};
 use lance::deps::arrow_array::cast::AsArray;
-use lance::deps::arrow_array::types::{Int32Type, UInt32Type, UInt64Type};
+use lance::deps::arrow_array::types::Int32Type;
 use lance::deps::arrow_array::{
     Array, ArrayRef, BooleanArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
     StringArray,
@@ -21,7 +21,7 @@ use tempfile::tempdir;
 use lance_dedup_rs::{
     build_decision_batch_reader, cluster_minhash_index, emit_dedup_columns, locate_minhash_index,
     ClusterConfig, ColumnConflictPolicy, IndexConfig, LanceDedupError, OutputColumnConfig,
-    SelectionViewReceipt, WinnerConfig,
+    WinnerConfig,
 };
 
 fn table_schema() -> Arc<Schema> {
@@ -86,12 +86,10 @@ fn text_data_file_paths(dataset: &Dataset) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn emit_adds_columns_without_rewriting_text_supports_conflict_and_selection_view() {
+async fn emit_adds_columns_without_rewriting_text_and_enforces_conflict_policy() {
     let dir = tempdir().expect("tempdir");
     let ds_uri = dir.path().join("corpus.lance");
     let ds_uri_str = ds_uri.to_str().expect("utf8 ds uri");
-    let view_uri = dir.path().join("selection_view.lance");
-    let view_uri_str = view_uri.to_str().expect("utf8 view uri");
 
     let dup = "lance zero copy columnar storage with minhash lsh scalar index deduplication";
     let unique = "astronomical spectroscopy reveals chemical composition of distant exoplanet atmospheres";
@@ -132,14 +130,13 @@ async fn emit_adds_columns_without_rewriting_text_supports_conflict_and_selectio
     let streamed_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(streamed_rows, 4);
 
-    // 2. Non-destructive emit with audit columns, hygiene narrowing, and selection view.
+    // 2. Non-destructive emit with audit columns and monotonic hygiene narrowing.
     let output_cfg = OutputColumnConfig::selected("selected")
         .with_cluster_id_column("dedup_cluster_id")
         .with_duplicate_of_column("duplicate_of")
-        .with_hygiene_pass_column("hygiene_pass")
-        .with_selection_view_uri(view_uri_str);
+        .with_hygiene_pass_column("hygiene_pass");
 
-    let emit_res = emit_dedup_columns(&mut dataset, "text", &cluster.decisions, &output_cfg)
+    let emit_res = emit_dedup_columns(&mut dataset, &cluster.decisions, &output_cfg)
         .await
         .expect("emit dedup columns");
     assert_eq!(emit_res.total_live_rows, 4);
@@ -147,7 +144,7 @@ async fn emit_adds_columns_without_rewriting_text_supports_conflict_and_selectio
     assert_eq!(emit_res.duplicate_rows, 1);
     assert_gt!(emit_res.dataset_version, 1);
 
-    // Prove original `text` data files were NEVER rewritten!
+    // Prove original `text` data files were NEVER rewritten.
     let text_files_after = text_data_file_paths(&dataset);
     assert_eq!(text_files_after, text_files_before);
 
@@ -181,40 +178,9 @@ async fn emit_adds_columns_without_rewriting_text_supports_conflict_and_selectio
     assert!(!dup_batch["hygiene_pass"].as_boolean().value(0));
     assert!(!dup_batch["duplicate_of"].is_null(0));
 
-    // Verify selection view Lance dataset + JSON receipt.
-    let sv = emit_res.selection_view.expect("selection view result");
-    let receipt_path = sv.receipt_path.expect("local receipt path");
-    let receipt_json = std::fs::read_to_string(&receipt_path).expect("read receipt");
-    let decoded_receipt: SelectionViewReceipt =
-        serde_json::from_str(&receipt_json).expect("parse receipt");
-    assert_eq!(decoded_receipt, sv.receipt);
-    assert_eq!(decoded_receipt.selected_rows, 3);
-    assert_eq!(decoded_receipt.duplicate_rows, 1);
-
-    let view_ds = Dataset::open(&sv.uri).await.expect("open selection view");
-    let view_batch = view_ds
-        .scan()
-        .try_into_batch()
-        .await
-        .expect("scan selection view");
-    assert_eq!(view_batch.num_rows(), 1);
-    assert_eq!(
-        view_batch["fragment_id"]
-            .as_primitive::<UInt32Type>()
-            .value(0),
-        0
-    );
-    assert_eq!(
-        view_batch["row_count"]
-            .as_primitive::<UInt64Type>()
-            .value(0),
-        3
-    );
-
     // 3. Re-emitting onto existing `selected` column with Fail policy must fail closed.
     let conflict_err = emit_dedup_columns(
         &mut dataset,
-        "text",
         &cluster.decisions,
         &OutputColumnConfig::selected("selected"),
     )
@@ -224,10 +190,10 @@ async fn emit_adds_columns_without_rewriting_text_supports_conflict_and_selectio
         Err(LanceDedupError::OutputColumnExists { ref column }) if column == "selected"
     ));
 
-    // 4. Overwrite policy with IsDuplicate polarity replaces the column cleanly without rewriting text.
+    // 4. Overwrite policy with IsDuplicate polarity replaces the column without rewriting text.
     let overwrite_cfg = OutputColumnConfig::is_duplicate("selected")
         .with_conflict_policy(ColumnConflictPolicy::Overwrite);
-    emit_dedup_columns(&mut dataset, "text", &cluster.decisions, &overwrite_cfg)
+    emit_dedup_columns(&mut dataset, &cluster.decisions, &overwrite_cfg)
         .await
         .expect("overwrite existing column");
     assert_eq!(text_data_file_paths(&dataset), text_files_before);
@@ -263,7 +229,7 @@ async fn emit_supports_branch_isolation_leaving_main_untouched() {
     .expect("cluster");
 
     let branch_cfg = OutputColumnConfig::selected("selected").with_branch("dedup-staging");
-    let res = emit_dedup_columns(&mut dataset, "text", &cluster.decisions, &branch_cfg)
+    let res = emit_dedup_columns(&mut dataset, &cluster.decisions, &branch_cfg)
         .await
         .expect("emit on branch");
     assert_eq!(res.branch.as_deref(), Some("dedup-staging"));
@@ -291,8 +257,6 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
     let dir = tempdir().expect("tempdir");
     let ds_uri = dir.path().join("with_deletes.lance");
     let ds_uri_str = ds_uri.to_str().expect("utf8 ds uri");
-    let view_uri = dir.path().join("with_deletes_view.lance");
-    let view_uri_str = view_uri.to_str().expect("utf8 view uri");
 
     let dup = "deletion vector alignment test ensures deleted physical rows stay masked on merge";
     let unique_a = "geological stratigraphy of cambrian trilobite fossils in burgess shale outcrops";
@@ -303,7 +267,7 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
         ds_uri_str,
         build_table_batch(&[
             (0, dup, 0.4, Some(true)),
-            (1, dup, 0.99, Some(true)), // Highest quality, will be deleted before dedup!
+            (1, dup, 0.99, Some(true)), // Highest quality, will be deleted before dedup.
             (2, unique_a, 0.6, Some(true)),
         ]),
         WriteMode::Create,
@@ -312,7 +276,7 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
     let mut dataset = write_dataset(
         ds_uri_str,
         build_table_batch(&[
-            (3, dup, 0.8, Some(true)), // Should become the surviving winner after id=1 is deleted.
+            (3, dup, 0.8, Some(true)), // Becomes surviving winner after id=1 is deleted.
             (4, unique_b, 0.5, Some(true)), // Will be deleted before dedup.
             (5, "", 0.1, Some(true)),       // Tokenless live row: stays selected.
         ]),
@@ -343,8 +307,7 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
     let output_cfg = OutputColumnConfig::selected("selected")
         .with_cluster_id_column("dedup_cluster_id")
         .with_duplicate_of_column("duplicate_of")
-        .with_hygiene_pass_column("hygiene_pass")
-        .with_selection_view_uri(view_uri_str);
+        .with_hygiene_pass_column("hygiene_pass");
 
     // Stream reader emits exactly the 4 live rows with non-null `selected: Boolean`.
     let reader = build_decision_batch_reader(&dataset, &cluster.decisions, &output_cfg, 64)
@@ -360,7 +323,7 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
     }
 
     // Emit columns non-destructively onto the dataset containing deletion vectors.
-    let emit_res = emit_dedup_columns(&mut dataset, "text", &cluster.decisions, &output_cfg)
+    let emit_res = emit_dedup_columns(&mut dataset, &cluster.decisions, &output_cfg)
         .await
         .expect("emit with deletes");
     assert_eq!(emit_res.total_live_rows, 4);
@@ -385,11 +348,4 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
         .to_vec();
     sel_ids.sort_unstable();
     assert_eq!(sel_ids, vec![2, 3, 5]);
-
-    // Verify selection view reflects only live selected rows across both fragments (1 + 2 = 3).
-    let sv = emit_res.selection_view.expect("selection view");
-    assert_eq!(sv.receipt.total_live_rows, 4);
-    assert_eq!(sv.receipt.selected_rows, 3);
-    assert_eq!(sv.receipt.duplicate_rows, 1);
-    assert_eq!(sv.receipt.fragment_count, 2);
 }

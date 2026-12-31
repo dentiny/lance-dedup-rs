@@ -63,9 +63,6 @@ pub struct OutputColumnConfig {
     pub conflict_policy: ColumnConflictPolicy,
     /// Optional Lance branch name to create and write into for isolated verification before promote.
     pub branch: Option<String>,
-    /// Optional destination URI for materializing a zero-copy row-selection view
-    /// `(fragment_id, row_offsets, row_count)` plus an immutable JSON receipt.
-    pub selection_view_uri: Option<String>,
 }
 
 impl Default for OutputColumnConfig {
@@ -87,7 +84,6 @@ impl OutputColumnConfig {
             hygiene_pass_column: None,
             conflict_policy: ColumnConflictPolicy::Fail,
             branch: None,
-            selection_view_uri: None,
         }
     }
 
@@ -134,13 +130,6 @@ impl OutputColumnConfig {
     #[inline]
     pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
         self.branch = Some(branch.into());
-        self
-    }
-
-    /// Enables writing an accompanying zero-copy row-selection view and JSON receipt at `uri`.
-    #[inline]
-    pub fn with_selection_view_uri(mut self, uri: impl Into<String>) -> Self {
-        self.selection_view_uri = Some(uri.into());
         self
     }
 
@@ -193,16 +182,6 @@ impl OutputColumnConfig {
         if self.branch.as_deref().is_some_and(|b| b.trim().is_empty()) {
             return Err(LanceDedupError::invalid_config(
                 "output.branch must not be empty when set",
-            ));
-        }
-
-        if self
-            .selection_view_uri
-            .as_deref()
-            .is_some_and(|u| u.trim().is_empty())
-        {
-            return Err(LanceDedupError::invalid_config(
-                "output.selection_view_uri must not be empty when set",
             ));
         }
 
