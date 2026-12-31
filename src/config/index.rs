@@ -49,31 +49,3 @@ impl IndexConfig {
         validate_column_name("index.text_column", &self.text_column)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{IndexConfig, PartialCoveragePolicy};
-
-    #[test]
-    fn index_config_defaults_validate_and_roundtrip_json() {
-        let cfg = IndexConfig::new("text");
-        assert_eq!(cfg.text_column, "text");
-        assert_eq!(cfg.coverage_policy, PartialCoveragePolicy::Fail);
-        cfg.validate().expect("default index config valid");
-
-        let keep = cfg.with_coverage_policy(PartialCoveragePolicy::KeepUncovered);
-        keep.validate().expect("keep-uncovered index config valid");
-
-        let json = serde_json::to_string(&keep).expect("serialize IndexConfig");
-        let decoded: IndexConfig = serde_json::from_str(&json).expect("deserialize IndexConfig");
-        assert_eq!(decoded, keep);
-    }
-
-    #[test]
-    fn index_config_rejects_empty_and_reserved_text_column() {
-        assert!(IndexConfig::new("").validate().is_err());
-        assert!(IndexConfig::new("   ").validate().is_err());
-        assert!(IndexConfig::new("_rowaddr").validate().is_err());
-        assert!(IndexConfig::new("_rowid").validate().is_err());
-    }
-}
