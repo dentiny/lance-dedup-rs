@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod error;
+pub mod index;
 
 pub use config::{
     ClusterConfig, ColumnConflictPolicy, EmitPolarity, IndexConfig, LanceDedupConfig,
@@ -17,3 +18,4 @@ pub use config::{
 pub use corpus_dedup_core as core;
 pub use corpus_dedup_fuzzy as fuzzy;
 pub use error::{LanceDedupError, Result};
+pub use index::{locate_minhash_index, LiveRowMask, LocatedMinHashIndex, MinHashSegment};
