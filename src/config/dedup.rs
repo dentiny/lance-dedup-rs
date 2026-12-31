@@ -1,4 +1,4 @@
-//! Top-level deduplication pipeline configuration composed of stage-focused sub-configs.
+//! Top-level deduplication pipeline configuration composed of focused sub-configs.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,14 +15,14 @@ use crate::error::{LanceDedupError, Result};
 /// reused across datasets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LanceDedupConfig {
-    /// Stage 1: target indexed text column and fragment coverage policy.
+    /// Target indexed text column and fragment coverage policy.
     pub index: IndexConfig,
-    /// Stage 2 & 3: hot-bucket protection, non-transitive rescue, and DSU parallelism.
+    /// Hot-bucket protection, non-transitive rescue, and DSU parallelism options.
     pub cluster: ClusterConfig,
-    /// Stage 3: winner-election policy and lazy metadata projection columns.
+    /// Winner-election policy and lazy metadata projection columns.
     pub winner: WinnerConfig,
-    /// Stage 4: non-destructive output column schema, polarity, branch isolation, and selection
-    /// view options.
+    /// Non-destructive output column schema, polarity, branch isolation, and selection view
+    /// options.
     pub output: OutputColumnConfig,
 }
 
@@ -38,35 +38,35 @@ impl LanceDedupConfig {
         }
     }
 
-    /// Replaces the Stage 1 index discovery and coverage configuration.
+    /// Replaces the index discovery and fragment coverage configuration.
     #[inline]
     pub fn with_index(mut self, index: IndexConfig) -> Self {
         self.index = index;
         self
     }
 
-    /// Replaces the Stage 2 & 3 clustering and non-transitive rescue configuration.
+    /// Replaces the clustering and non-transitive rescue configuration.
     #[inline]
     pub fn with_cluster(mut self, cluster: ClusterConfig) -> Self {
         self.cluster = cluster;
         self
     }
 
-    /// Replaces the Stage 3 winner-election and metadata projection configuration.
+    /// Replaces the winner-election and metadata projection configuration.
     #[inline]
     pub fn with_winner(mut self, winner: WinnerConfig) -> Self {
         self.winner = winner;
         self
     }
 
-    /// Replaces the Stage 4 output column emission configuration.
+    /// Replaces the output column emission configuration.
     #[inline]
     pub fn with_output(mut self, output: OutputColumnConfig) -> Self {
         self.output = output;
         self
     }
 
-    /// Validates every sub-configuration and cross-stage column invariants (fail-closed).
+    /// Validates every sub-configuration and cross-config column invariants (fail-closed).
     pub fn validate(&self) -> Result<()> {
         self.index.validate()?;
         self.cluster.validate()?;
@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn composed_config_propagates_subconfig_errors_and_rejects_cross_stage_collisions() {
+    fn composed_config_propagates_subconfig_errors_and_rejects_column_collisions() {
         // Sub-config error propagation.
         assert!(LanceDedupConfig::new("").validate().is_err());
         assert!(LanceDedupConfig::new("text")
@@ -159,7 +159,7 @@ mod tests {
             .validate()
             .is_err());
 
-        // Cross-stage input/output column collisions.
+        // Cross-config input/output column collisions.
         assert!(LanceDedupConfig::new("text")
             .with_output(OutputColumnConfig::selected("text"))
             .validate()

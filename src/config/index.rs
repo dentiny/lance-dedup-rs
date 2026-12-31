@@ -1,4 +1,4 @@
-//! Index discovery and fragment coverage configuration for Stage 1.
+//! Index discovery and fragment coverage configuration.
 
 use serde::{Deserialize, Serialize};
 

@@ -1,4 +1,4 @@
-//! Winner-election policy and lazy metadata projection configuration for Stage 3.
+//! Winner-election policy and lazy metadata projection configuration.
 
 use corpus_dedup_core::BuiltInPolicy;
 use serde::{Deserialize, Serialize};

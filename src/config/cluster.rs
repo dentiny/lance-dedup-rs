@@ -11,8 +11,8 @@ pub const DEFAULT_MAX_BUCKET_SIZE: usize = corpus_dedup_fuzzy::lsh::config::DEFA
 /// Default minimum document count before switching from serial to parallel Rayon execution.
 pub const DEFAULT_PARALLEL_THRESHOLD: usize = 1_024;
 
-/// Configuration for Stage 2 & 3 LSH band clustering, hot-bucket protection, optional `u16`
-/// non-transitive rescue, and DSU parallelism.
+/// Configuration for LSH band clustering, hot-bucket protection, optional `u16` non-transitive
+/// rescue, and DSU parallelism.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClusterConfig {
     /// Optional upper bound on active documents per LSH bucket before [`Self::hot_bucket_policy`]
