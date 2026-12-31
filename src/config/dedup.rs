@@ -120,7 +120,7 @@ mod tests {
                     .with_max_bucket_size(Some(2_048))
                     .with_hot_bucket_policy(HotBucketPolicy::Skip)
                     .with_non_transitive_rescue(0.75)
-                    .with_parallel_threshold(512),
+                    .with_parallel_min_docs(512),
             )
             .with_winner(
                 WinnerConfig::highest_quality("quality_score").with_text_len_column("text_len"),

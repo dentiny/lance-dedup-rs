@@ -9,7 +9,7 @@ use crate::error::{LanceDedupError, Result};
 pub const DEFAULT_MAX_BUCKET_SIZE: usize = corpus_dedup_fuzzy::lsh::config::DEFAULT_MAX_BUCKET_SIZE;
 
 /// Default minimum document count before switching from serial to parallel Rayon execution.
-pub const DEFAULT_PARALLEL_THRESHOLD: usize = 1_024;
+pub const DEFAULT_PARALLEL_MIN_DOCS: usize = 1_024;
 
 /// Configuration for LSH band clustering, hot-bucket protection, optional `u16` non-transitive
 /// rescue, and DSU parallelism.
@@ -26,8 +26,9 @@ pub struct ClusterConfig {
     /// elected cluster representatives falls below `threshold` are rescued back to surviving
     /// representatives, preventing false `A ≈ B, B ≈ C` transitive chains.
     pub non_transitive_rescue_threshold: Option<f64>,
-    /// Minimum document count before using parallel DSU and cluster processing.
-    pub parallel_threshold: usize,
+    /// Minimum document count required before switching from serial to parallel DSU and cluster
+    /// processing.
+    pub parallel_min_docs: usize,
 }
 
 impl Default for ClusterConfig {
@@ -36,14 +37,14 @@ impl Default for ClusterConfig {
             max_bucket_size: Some(DEFAULT_MAX_BUCKET_SIZE),
             hot_bucket_policy: HotBucketPolicy::Truncate,
             non_transitive_rescue_threshold: None,
-            parallel_threshold: DEFAULT_PARALLEL_THRESHOLD,
+            parallel_min_docs: DEFAULT_PARALLEL_MIN_DOCS,
         }
     }
 }
 
 impl ClusterConfig {
     /// Creates a default clustering configuration (`max_bucket_size = 10_000`, `Truncate`,
-    /// rescue disabled, `parallel_threshold = 1_024`).
+    /// rescue disabled, `parallel_min_docs = 1_024`).
     #[inline]
     pub fn new() -> Self {
         Self::default()
@@ -70,10 +71,10 @@ impl ClusterConfig {
         self
     }
 
-    /// Sets the minimum document count for parallel execution.
+    /// Sets the minimum document count required before switching to parallel execution.
     #[inline]
-    pub const fn with_parallel_threshold(mut self, parallel_threshold: usize) -> Self {
-        self.parallel_threshold = parallel_threshold;
+    pub const fn with_parallel_min_docs(mut self, min_docs: usize) -> Self {
+        self.parallel_min_docs = min_docs;
         self
     }
 
@@ -102,25 +103,25 @@ mod tests {
     use corpus_dedup_fuzzy::HotBucketPolicy;
     use more_asserts::assert_gt;
 
-    use super::{ClusterConfig, DEFAULT_MAX_BUCKET_SIZE, DEFAULT_PARALLEL_THRESHOLD};
+    use super::{ClusterConfig, DEFAULT_MAX_BUCKET_SIZE, DEFAULT_PARALLEL_MIN_DOCS};
 
     #[test]
     fn cluster_config_defaults_validate_and_roundtrip_json() {
         assert_gt!(DEFAULT_MAX_BUCKET_SIZE, 0);
-        assert_gt!(DEFAULT_PARALLEL_THRESHOLD, 0);
+        assert_gt!(DEFAULT_PARALLEL_MIN_DOCS, 0);
 
         let default_cfg = ClusterConfig::new();
         assert_eq!(default_cfg.max_bucket_size, Some(DEFAULT_MAX_BUCKET_SIZE));
         assert_eq!(default_cfg.hot_bucket_policy, HotBucketPolicy::Truncate);
         assert_eq!(default_cfg.non_transitive_rescue_threshold, None);
-        assert_eq!(default_cfg.parallel_threshold, DEFAULT_PARALLEL_THRESHOLD);
+        assert_eq!(default_cfg.parallel_min_docs, DEFAULT_PARALLEL_MIN_DOCS);
         default_cfg.validate().expect("default cluster config valid");
 
         let custom = ClusterConfig::new()
             .with_max_bucket_size(Some(2_048))
             .with_hot_bucket_policy(HotBucketPolicy::Skip)
             .with_non_transitive_rescue(0.75)
-            .with_parallel_threshold(512);
+            .with_parallel_min_docs(512);
         custom.validate().expect("custom cluster config valid");
 
         let json = serde_json::to_string(&custom).expect("serialize ClusterConfig");
