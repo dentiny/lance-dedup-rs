@@ -1,5 +1,5 @@
-//! Non-destructive `_rowaddr`-aligned Arrow `RecordBatch` streaming and Lance column emission,
-//! with optional branch isolation and conflict protection.
+//! Pure read-only streaming Arrow `RecordBatchReader` emitting `_rowaddr`-aligned deduplication
+//! decisions for every live row of a Lance dataset.
 
 use std::sync::Arc;
 
@@ -12,11 +12,8 @@ use lance::Dataset;
 use lance_core::utils::address::RowAddress;
 use lance_core::ROW_ADDR;
 
-use crate::config::{ColumnConflictPolicy, OutputColumnConfig};
+use crate::config::OutputColumnConfig;
 use crate::error::{LanceDedupError, Result};
-
-/// Default batch size emitted by [`DecisionBatchReader`].
-pub const DEFAULT_EMIT_BATCH_ROWS: usize = 65_536;
 
 /// Compact representation of live physical row offsets within one Lance fragment.
 ///
@@ -60,35 +57,18 @@ impl LiveFragmentRows {
     }
 }
 
-/// Summary counts and provenance returned by [`emit_dedup_columns`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmitResult {
-    /// Dataset version committed after emitting columns.
-    pub dataset_version: u64,
-    /// Branch name written to when branch isolation was configured (`None` for in-place write).
-    pub branch: Option<String>,
-    /// Total live rows aligned and emitted across all active fragments.
-    pub total_live_rows: u64,
-    /// Number of surviving rows (`is_selected == true`).
-    pub selected_rows: u64,
-    /// Number of duplicate rows (`is_selected == false`).
-    pub duplicate_rows: u64,
-    /// Columns written or updated on the target dataset.
-    pub written_columns: Vec<String>,
-}
-
 /// Streaming Arrow [`RecordBatchReader`] emitting `_rowaddr`-aligned deduplication decision
-/// batches for every live row of a Lance dataset without touching text payloads.
+/// batches for every live row of a Lance dataset without mutating the dataset or reading text
+/// payloads.
 ///
-/// Can be consumed directly by downstream Arrow/DataFusion pipelines or fed straight into
-/// [`Dataset::merge`] for non-destructive column evolution.
+/// Callers can pass this reader directly to `Dataset::merge(reader, "_rowaddr", "_rowaddr")` on
+/// `main` or a branch, feed it into DataFusion, or consume the Arrow `RecordBatch`es in memory.
 pub struct DecisionBatchReader {
     schema: SchemaRef,
     live_fragments: Vec<LiveFragmentRows>,
     decisions: Vec<DedupDecision>,
     decision_cursor: usize,
     output: OutputColumnConfig,
-    batch_size: usize,
     frag_idx: usize,
     frag_pos: usize,
 }
@@ -108,6 +88,12 @@ impl DecisionBatchReader {
         Arc::new(Schema::new(fields))
     }
 
+    /// Total number of live dataset rows that this reader will emit across all batches.
+    #[inline]
+    pub fn total_live_rows(&self) -> u64 {
+        self.live_fragments.iter().map(|f| f.len() as u64).sum()
+    }
+
     fn next_batch_inner(&mut self) -> std::result::Result<Option<RecordBatch>, ArrowError> {
         while self.frag_idx < self.live_fragments.len()
             && self.frag_pos >= self.live_fragments[self.frag_idx].len()
@@ -119,20 +105,21 @@ impl DecisionBatchReader {
             return Ok(None);
         }
 
-        let mut row_addrs = Vec::with_capacity(self.batch_size);
-        let mut primary_flags = Vec::with_capacity(self.batch_size);
+        let batch_size = self.output.batch_size;
+        let mut row_addrs = Vec::with_capacity(batch_size);
+        let mut primary_flags = Vec::with_capacity(batch_size);
         let mut cluster_ids = self
             .output
             .cluster_id_column
             .as_ref()
-            .map(|_| Vec::with_capacity(self.batch_size));
+            .map(|_| Vec::with_capacity(batch_size));
         let mut duplicate_ofs = self
             .output
             .duplicate_of_column
             .as_ref()
-            .map(|_| Vec::with_capacity(self.batch_size));
+            .map(|_| Vec::with_capacity(batch_size));
 
-        while row_addrs.len() < self.batch_size && self.frag_idx < self.live_fragments.len() {
+        while row_addrs.len() < batch_size && self.frag_idx < self.live_fragments.len() {
             let frag = &self.live_fragments[self.frag_idx];
             if self.frag_pos >= frag.len() {
                 self.frag_idx += 1;
@@ -208,20 +195,14 @@ impl RecordBatchReader for DecisionBatchReader {
     }
 }
 
-/// Builds a streaming [`DecisionBatchReader`] aligned 1:1 with every live row in `dataset`,
-/// without mutating the dataset or reading text payloads.
+/// Builds a read-only streaming [`DecisionBatchReader`] aligned 1:1 with every live row in
+/// `dataset`, without mutating the dataset or reading text payloads.
 pub async fn build_decision_batch_reader(
     dataset: &Dataset,
     decisions: &[DedupDecision],
     output: &OutputColumnConfig,
-    batch_size: usize,
 ) -> Result<DecisionBatchReader> {
     output.validate()?;
-    if batch_size == 0 {
-        return Err(LanceDedupError::invalid_config(
-            "emit batch_size must be > 0",
-        ));
-    }
 
     let live_fragments = collect_live_fragments(dataset).await?;
     let mut sorted_decisions = decisions.to_vec();
@@ -235,95 +216,8 @@ pub async fn build_decision_batch_reader(
         decisions: sorted_decisions,
         decision_cursor: 0,
         output: output.clone(),
-        batch_size,
         frag_idx: 0,
         frag_pos: 0,
-    })
-}
-
-/// Emits deduplication decision columns non-destructively onto `dataset` (or onto an isolated
-/// Lance branch when `output.branch` is set), aligned by physical `_rowaddr` without rewriting
-/// existing text or payload data files.
-///
-/// - Enforces [`ColumnConflictPolicy::Fail`] before mutating the dataset.
-/// - Supports optional audit columns (`cluster_id_column`, `duplicate_of_column`).
-pub async fn emit_dedup_columns(
-    dataset: &mut Dataset,
-    decisions: &[DedupDecision],
-    output: &OutputColumnConfig,
-) -> Result<EmitResult> {
-    output.validate()?;
-
-    let existing_emitted: Vec<String> = output
-        .emitted_columns()
-        .into_iter()
-        .filter(|col| dataset.schema().field(col).is_some())
-        .map(str::to_string)
-        .collect();
-
-    if !existing_emitted.is_empty() && output.conflict_policy == ColumnConflictPolicy::Fail {
-        return Err(LanceDedupError::OutputColumnExists {
-            column: existing_emitted[0].clone(),
-        });
-    }
-
-    let live_fragments = collect_live_fragments(dataset).await?;
-    let mut sorted_decisions = decisions.to_vec();
-    if !sorted_decisions.is_sorted_by_key(|d| d.doc_id) {
-        sorted_decisions.sort_unstable_by_key(|d| d.doc_id);
-    }
-
-    let (total_live_rows, selected_rows, duplicate_rows) =
-        summarize_live_counts(&live_fragments, &sorted_decisions);
-
-    let reader = DecisionBatchReader {
-        schema: DecisionBatchReader::output_schema(output),
-        live_fragments,
-        decisions: sorted_decisions,
-        decision_cursor: 0,
-        output: output.clone(),
-        batch_size: DEFAULT_EMIT_BATCH_ROWS,
-        frag_idx: 0,
-        frag_pos: 0,
-    };
-
-    // Route writes to an isolated Lance branch when configured; main stays untouched.
-    let mut branch_ds = if let Some(ref branch_name) = output.branch {
-        Some(
-            dataset
-                .create_branch(branch_name, dataset.version().version, None)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let target: &mut Dataset = match branch_ds.as_mut() {
-        Some(branch) => branch,
-        None => dataset,
-    };
-
-    // Metadata-only drop for columns being overwritten.
-    if !existing_emitted.is_empty() {
-        let drop_refs: Vec<&str> = existing_emitted.iter().map(String::as_str).collect();
-        target.drop_columns(&drop_refs).await?;
-    }
-
-    // Non-destructive column evolution joined on physical `_rowaddr` (never rewrites text files).
-    target.merge(reader, ROW_ADDR, ROW_ADDR).await?;
-
-    let written_columns = output
-        .emitted_columns()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
-    Ok(EmitResult {
-        dataset_version: target.version().version,
-        branch: output.branch.clone(),
-        total_live_rows,
-        selected_rows,
-        duplicate_rows,
-        written_columns,
     })
 }
 
@@ -369,15 +263,4 @@ async fn collect_live_fragments(dataset: &Dataset) -> Result<Vec<LiveFragmentRow
     }
 
     Ok(out)
-}
-
-/// Computes `(total_live_rows, selected_rows, duplicate_rows)` across all active fragments.
-fn summarize_live_counts(
-    live_fragments: &[LiveFragmentRows],
-    sorted_decisions: &[DedupDecision],
-) -> (u64, u64, u64) {
-    let total_live_rows: u64 = live_fragments.iter().map(|f| f.len() as u64).sum();
-    let duplicate_rows: u64 = sorted_decisions.iter().filter(|d| d.is_duplicate).count() as u64;
-    let selected_rows = total_live_rows.saturating_sub(duplicate_rows);
-    (total_live_rows, selected_rows, duplicate_rows)
 }

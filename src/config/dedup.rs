@@ -21,8 +21,7 @@ pub struct LanceDedupConfig {
     pub cluster: ClusterConfig,
     /// Winner-election policy and lazy metadata projection columns.
     pub winner: WinnerConfig,
-    /// Non-destructive output column schema, polarity, conflict policy, and branch isolation
-    /// options.
+    /// Arrow `RecordBatch` output schema, column names, polarity, and batch size options.
     pub output: OutputColumnConfig,
 }
 

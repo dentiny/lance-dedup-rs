@@ -1,4 +1,4 @@
-//! Output column schema, boolean polarity, conflict protection, and emission options.
+//! Arrow `RecordBatch` output schema, column naming, boolean polarity, and batching options.
 
 use std::collections::HashSet;
 
@@ -9,6 +9,9 @@ use crate::error::{LanceDedupError, Result};
 
 /// Default name of the primary boolean output column when using [`EmitPolarity::Selected`].
 pub const DEFAULT_SELECTED_COLUMN: &str = "selected";
+
+/// Default number of rows emitted per Arrow `RecordBatch`.
+pub const DEFAULT_OUTPUT_BATCH_ROWS: usize = 65_536;
 
 /// Boolean semantics written to the primary deduplication output column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,34 +36,26 @@ impl EmitPolarity {
     }
 }
 
-/// Strategy applied when any target output column already exists in the Lance dataset schema.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnConflictPolicy {
-    /// Fail closed with [`LanceDedupError::OutputColumnExists`] to prevent accidental overwrite.
-    #[default]
-    Fail,
-    /// Overwrite existing output columns in place via Lance column update.
-    Overwrite,
-}
-
-/// Configuration controlling how deduplication decisions are emitted back onto a Lance dataset.
+/// Configuration describing the Arrow `RecordBatch` schema and batching emitted by
+/// [`crate::output::DecisionBatchReader`].
+///
+/// The emitted batches are always anchored by a non-null `_rowaddr: UInt64` column so callers can
+/// directly feed the stream into `Dataset::merge(..., "_rowaddr", "_rowaddr")`, DataFusion, or
+/// custom pipelines without this library mutating the source dataset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputColumnConfig {
-    /// Name of the primary boolean decision column (for example, `"selected"` or
+    /// Name of the primary non-null boolean decision column (for example, `"selected"` or
     /// `"dedup_is_duplicate"`).
     pub column_name: String,
     /// Boolean polarity for [`Self::column_name`].
     pub polarity: EmitPolarity,
-    /// Optional `u64` audit column storing each row's cluster representative identifier.
+    /// Optional non-null `u64` audit column storing each row's cluster representative `_rowaddr`.
     pub cluster_id_column: Option<String>,
-    /// Optional nullable `u64` audit column storing the winning representative identifier for
+    /// Optional nullable `u64` audit column storing the winning representative `_rowaddr` for
     /// duplicate rows (`NULL` for surviving representatives and singletons).
     pub duplicate_of_column: Option<String>,
-    /// Behavior when any emitted column name already exists on the dataset.
-    pub conflict_policy: ColumnConflictPolicy,
-    /// Optional Lance branch name to create and write into for isolated verification before promote.
-    pub branch: Option<String>,
+    /// Maximum number of rows per emitted Arrow `RecordBatch`.
+    pub batch_size: usize,
 }
 
 impl Default for OutputColumnConfig {
@@ -79,8 +74,7 @@ impl OutputColumnConfig {
             polarity: EmitPolarity::Selected,
             cluster_id_column: None,
             duplicate_of_column: None,
-            conflict_policy: ColumnConflictPolicy::Fail,
-            branch: None,
+            batch_size: DEFAULT_OUTPUT_BATCH_ROWS,
         }
     }
 
@@ -94,7 +88,7 @@ impl OutputColumnConfig {
         }
     }
 
-    /// Enables emitting a `u64` cluster identifier audit column.
+    /// Enables emitting a non-null `u64` cluster identifier audit column.
     #[inline]
     pub fn with_cluster_id_column(mut self, column: impl Into<String>) -> Self {
         self.cluster_id_column = Some(column.into());
@@ -108,21 +102,15 @@ impl OutputColumnConfig {
         self
     }
 
-    /// Sets the conflict policy when target output columns already exist.
+    /// Sets the maximum number of rows emitted per Arrow `RecordBatch`.
     #[inline]
-    pub fn with_conflict_policy(mut self, policy: ColumnConflictPolicy) -> Self {
-        self.conflict_policy = policy;
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
         self
     }
 
-    /// Routes column emission to a dedicated Lance branch.
-    #[inline]
-    pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
-        self.branch = Some(branch.into());
-        self
-    }
-
-    /// Returns all emitted column names (`column_name` plus configured audit columns).
+    /// Returns all user-named output columns (`column_name` plus configured audit columns),
+    /// excluding the fixed `_rowaddr` anchor column.
     pub fn emitted_columns(&self) -> Vec<&str> {
         let mut cols = Vec::with_capacity(3);
         cols.push(self.column_name.as_str());
@@ -135,7 +123,7 @@ impl OutputColumnConfig {
         cols
     }
 
-    /// Validates all output column names, uniqueness, and emission parameters (fail-closed).
+    /// Validates all output column names, uniqueness, and batch size (fail-closed).
     pub fn validate(&self) -> Result<()> {
         validate_column_name("output.column_name", &self.column_name)?;
 
@@ -150,14 +138,14 @@ impl OutputColumnConfig {
         for col in self.emitted_columns() {
             if !seen.insert(col) {
                 return Err(LanceDedupError::invalid_config(format!(
-                    "duplicate output target column name '{col}'"
+                    "duplicate output column name '{col}'"
                 )));
             }
         }
 
-        if self.branch.as_deref().is_some_and(|b| b.trim().is_empty()) {
+        if self.batch_size == 0 {
             return Err(LanceDedupError::invalid_config(
-                "output.branch must not be empty when set",
+                "output.batch_size must be > 0",
             ));
         }
 
