@@ -9,6 +9,6 @@ pub mod winner;
 
 pub use cluster::{ClusterConfig, DEFAULT_MAX_BUCKET_SIZE, DEFAULT_PARALLEL_MIN_DOCS};
 pub use dedup::LanceDedupConfig;
-pub use index::{IndexConfig, PartialCoveragePolicy};
+pub use index::IndexConfig;
 pub use output::{ColumnConflictPolicy, EmitPolarity, OutputColumnConfig, DEFAULT_SELECTED_COLUMN};
 pub use winner::WinnerConfig;

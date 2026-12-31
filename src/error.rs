@@ -35,8 +35,7 @@ pub enum LanceDedupError {
         detail: String,
     },
 
-    /// One or more active fragments are not covered by the MinHash LSH index while
-    /// [`crate::config::PartialCoveragePolicy::Fail`] is active.
+    /// One or more active fragments are not covered by the MinHash LSH index (fail-closed).
     #[error(
         "MinHash LSH index on column '{text_column}' does not cover fragment ids {uncovered_fragment_ids:?}"
     )]
