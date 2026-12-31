@@ -18,4 +18,7 @@ pub use config::{
 pub use corpus_dedup_core as core;
 pub use corpus_dedup_fuzzy as fuzzy;
 pub use error::{LanceDedupError, Result};
-pub use index::{locate_minhash_index, LiveRowMask, LocatedMinHashIndex, MinHashSegment};
+pub use index::{
+    estimate_jaccard_u16, fetch_signatures, locate_minhash_index, BandPosting, BandsMergeReader,
+    FetchedSignatures, LiveRowMask, LocatedMinHashIndex, MinHashSegment, DEFAULT_BAND_BATCH_ROWS,
+};
