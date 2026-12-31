@@ -21,8 +21,7 @@ pub struct LanceDedupConfig {
     pub cluster: ClusterConfig,
     /// Winner-election policy and lazy metadata projection columns.
     pub winner: WinnerConfig,
-    /// Non-destructive output column schema, polarity, branch isolation, and selection view
-    /// options.
+    /// Arrow `RecordBatch` output schema, column names, polarity, and batch size options.
     pub output: OutputColumnConfig,
 }
 
@@ -77,7 +76,7 @@ impl LanceDedupConfig {
         input_columns.push(self.index.text_column.as_str());
         input_columns.extend(self.winner.projected_columns());
 
-        for target in self.output.all_target_columns() {
+        for target in self.output.emitted_columns() {
             if input_columns.contains(&target) {
                 return Err(LanceDedupError::invalid_config(format!(
                     "output target column '{target}' collides with an input column"

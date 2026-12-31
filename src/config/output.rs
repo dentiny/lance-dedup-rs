@@ -1,4 +1,4 @@
-//! Output column schema, boolean polarity, conflict protection, and emission options.
+//! Arrow `RecordBatch` output schema, column naming, boolean polarity, and batching options.
 
 use std::collections::HashSet;
 
@@ -9,6 +9,9 @@ use crate::error::{LanceDedupError, Result};
 
 /// Default name of the primary boolean output column when using [`EmitPolarity::Selected`].
 pub const DEFAULT_SELECTED_COLUMN: &str = "selected";
+
+/// Default number of rows emitted per Arrow `RecordBatch`.
+pub const DEFAULT_OUTPUT_BATCH_ROWS: usize = 65_536;
 
 /// Boolean semantics written to the primary deduplication output column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,41 +36,26 @@ impl EmitPolarity {
     }
 }
 
-/// Strategy applied when any target output column already exists in the Lance dataset schema.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnConflictPolicy {
-    /// Fail closed with [`LanceDedupError::OutputColumnExists`] to prevent accidental overwrite.
-    #[default]
-    Fail,
-    /// Overwrite existing output columns in place via Lance column update.
-    Overwrite,
-}
-
-/// Configuration controlling how deduplication decisions are emitted back onto a Lance dataset.
+/// Configuration describing the Arrow `RecordBatch` schema and batching emitted by
+/// [`crate::output::DecisionBatchReader`].
+///
+/// The emitted batches are always anchored by a non-null `_rowaddr: UInt64` column so callers can
+/// directly feed the stream into `Dataset::merge(..., "_rowaddr", "_rowaddr")`, DataFusion, or
+/// custom pipelines without this library mutating the source dataset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputColumnConfig {
-    /// Name of the primary boolean decision column (for example, `"selected"` or
+    /// Name of the primary non-null boolean decision column (for example, `"selected"` or
     /// `"dedup_is_duplicate"`).
     pub column_name: String,
     /// Boolean polarity for [`Self::column_name`].
     pub polarity: EmitPolarity,
-    /// Optional `u64` audit column storing each row's cluster representative identifier.
+    /// Optional non-null `u64` audit column storing each row's cluster representative `_rowaddr`.
     pub cluster_id_column: Option<String>,
-    /// Optional nullable `u64` audit column storing the winning representative identifier for
+    /// Optional nullable `u64` audit column storing the winning representative `_rowaddr` for
     /// duplicate rows (`NULL` for surviving representatives and singletons).
     pub duplicate_of_column: Option<String>,
-    /// Optional existing boolean column monotonically narrowed in place (`hygiene_pass &= selected`).
-    pub hygiene_pass_column: Option<String>,
-    /// Behavior when any emitted column name already exists on the dataset.
-    pub conflict_policy: ColumnConflictPolicy,
-    /// Optional Lance branch name to create and write into for isolated verification before promote.
-    pub branch: Option<String>,
-    /// Whether to automatically create a `BITMAP` scalar index on [`Self::column_name`].
-    pub create_bitmap_index: bool,
-    /// Optional destination URI for materializing a zero-copy row-selection view
-    /// `(fragment_id, row_offsets, row_count)` plus an immutable JSON receipt.
-    pub selection_view_uri: Option<String>,
+    /// Maximum number of rows per emitted Arrow `RecordBatch`.
+    pub batch_size: usize,
 }
 
 impl Default for OutputColumnConfig {
@@ -86,11 +74,7 @@ impl OutputColumnConfig {
             polarity: EmitPolarity::Selected,
             cluster_id_column: None,
             duplicate_of_column: None,
-            hygiene_pass_column: None,
-            conflict_policy: ColumnConflictPolicy::Fail,
-            branch: None,
-            create_bitmap_index: false,
-            selection_view_uri: None,
+            batch_size: DEFAULT_OUTPUT_BATCH_ROWS,
         }
     }
 
@@ -104,7 +88,7 @@ impl OutputColumnConfig {
         }
     }
 
-    /// Enables emitting a `u64` cluster identifier audit column.
+    /// Enables emitting a non-null `u64` cluster identifier audit column.
     #[inline]
     pub fn with_cluster_id_column(mut self, column: impl Into<String>) -> Self {
         self.cluster_id_column = Some(column.into());
@@ -118,43 +102,15 @@ impl OutputColumnConfig {
         self
     }
 
-    /// Enables monotonic narrowing of an existing boolean hygiene-pass column
-    /// (`hygiene_pass &= selected`).
+    /// Sets the maximum number of rows emitted per Arrow `RecordBatch`.
     #[inline]
-    pub fn with_hygiene_pass_column(mut self, column: impl Into<String>) -> Self {
-        self.hygiene_pass_column = Some(column.into());
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
         self
     }
 
-    /// Sets the conflict policy when target output columns already exist.
-    #[inline]
-    pub fn with_conflict_policy(mut self, policy: ColumnConflictPolicy) -> Self {
-        self.conflict_policy = policy;
-        self
-    }
-
-    /// Routes column emission to a dedicated Lance branch.
-    #[inline]
-    pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
-        self.branch = Some(branch.into());
-        self
-    }
-
-    /// Toggles automatic creation of a `BITMAP` scalar index on [`Self::column_name`].
-    #[inline]
-    pub fn with_bitmap_index(mut self, create_bitmap_index: bool) -> Self {
-        self.create_bitmap_index = create_bitmap_index;
-        self
-    }
-
-    /// Enables writing an accompanying zero-copy row-selection view and JSON receipt at `uri`.
-    #[inline]
-    pub fn with_selection_view_uri(mut self, uri: impl Into<String>) -> Self {
-        self.selection_view_uri = Some(uri.into());
-        self
-    }
-
-    /// Returns all newly emitted column names (`column_name` plus configured audit columns).
+    /// Returns all user-named output columns (`column_name` plus configured audit columns),
+    /// excluding the fixed `_rowaddr` anchor column.
     pub fn emitted_columns(&self) -> Vec<&str> {
         let mut cols = Vec::with_capacity(3);
         cols.push(self.column_name.as_str());
@@ -167,17 +123,7 @@ impl OutputColumnConfig {
         cols
     }
 
-    /// Returns all dataset columns written or updated by this configuration, including
-    /// [`Self::hygiene_pass_column`] when configured.
-    pub fn all_target_columns(&self) -> Vec<&str> {
-        let mut cols = self.emitted_columns();
-        if let Some(ref col) = self.hygiene_pass_column {
-            cols.push(col.as_str());
-        }
-        cols
-    }
-
-    /// Validates all output column names, uniqueness, and emission parameters (fail-closed).
+    /// Validates all output column names, uniqueness, and batch size (fail-closed).
     pub fn validate(&self) -> Result<()> {
         validate_column_name("output.column_name", &self.column_name)?;
 
@@ -187,32 +133,19 @@ impl OutputColumnConfig {
         if let Some(ref col) = self.duplicate_of_column {
             validate_column_name("output.duplicate_of_column", col)?;
         }
-        if let Some(ref col) = self.hygiene_pass_column {
-            validate_column_name("output.hygiene_pass_column", col)?;
-        }
 
-        let mut seen = HashSet::with_capacity(4);
-        for col in self.all_target_columns() {
+        let mut seen = HashSet::with_capacity(3);
+        for col in self.emitted_columns() {
             if !seen.insert(col) {
                 return Err(LanceDedupError::invalid_config(format!(
-                    "duplicate output target column name '{col}'"
+                    "duplicate output column name '{col}'"
                 )));
             }
         }
 
-        if self.branch.as_deref().is_some_and(|b| b.trim().is_empty()) {
+        if self.batch_size == 0 {
             return Err(LanceDedupError::invalid_config(
-                "output.branch must not be empty when set",
-            ));
-        }
-
-        if self
-            .selection_view_uri
-            .as_deref()
-            .is_some_and(|u| u.trim().is_empty())
-        {
-            return Err(LanceDedupError::invalid_config(
-                "output.selection_view_uri must not be empty when set",
+                "output.batch_size must be > 0",
             ));
         }
 

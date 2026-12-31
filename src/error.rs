@@ -5,7 +5,7 @@ use thiserror::Error;
 /// Result alias using [`LanceDedupError`].
 pub type Result<T> = std::result::Result<T, LanceDedupError>;
 
-/// Errors produced by Lance MinHash LSH index validation, clustering, or column emission.
+/// Errors produced by Lance MinHash LSH index validation, clustering, or Arrow batch emission.
 #[derive(Debug, Error)]
 pub enum LanceDedupError {
     /// Invalid deduplication or output configuration parameter.
@@ -46,17 +46,7 @@ pub enum LanceDedupError {
         uncovered_fragment_ids: Vec<u32>,
     },
 
-    /// Target output column already exists on the dataset while
-    /// [`crate::config::ColumnConflictPolicy::Fail`] is active.
-    #[error(
-        "output column '{column}' already exists on dataset (set ColumnConflictPolicy::Overwrite to replace)"
-    )]
-    OutputColumnExists {
-        /// Conflicting column name.
-        column: String,
-    },
-
-    /// Required source, metadata, or linkage column does not exist in the dataset schema.
+    /// Required source or metadata column does not exist in the dataset schema.
     #[error("missing required column '{column}' in dataset schema")]
     MissingColumn {
         /// Missing column name.
@@ -69,14 +59,6 @@ pub enum LanceDedupError {
         /// Description of the schema or metadata violation.
         detail: String,
     },
-
-    /// Underlying filesystem or receipt I/O failure.
-    #[error("i/o error: {0}")]
-    Io(#[from] std::io::Error),
-
-    /// JSON serialization or deserialization failure (index metadata or selection-view receipt).
-    #[error("json error: {0}")]
-    SerdeJson(#[from] serde_json::Error),
 
     /// Underlying [`corpus_dedup_core::DedupError`] from clustering or policy validation.
     #[error("dedup error: {0}")]
