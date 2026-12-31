@@ -88,7 +88,8 @@ async fn decision_batch_reader_emits_user_named_schema_without_mutating_dataset(
     let ds_uri_str = ds_uri.to_str().expect("utf8 ds uri");
 
     let dup = "lance zero copy columnar storage with minhash lsh scalar index deduplication";
-    let unique = "astronomical spectroscopy reveals chemical composition of distant exoplanet atmospheres";
+    let unique =
+        "astronomical spectroscopy reveals chemical composition of distant exoplanet atmospheres";
 
     let batch = build_table_batch(&[
         (0, dup, 0.4),
@@ -186,7 +187,8 @@ async fn decision_batch_reader_aligns_with_deleted_rows_and_merges_cleanly_on_ca
     let ds_uri_str = ds_uri.to_str().expect("utf8 ds uri");
 
     let dup = "deletion vector alignment test ensures deleted physical rows stay masked on merge";
-    let unique_a = "geological stratigraphy of cambrian trilobite fossils in burgess shale outcrops";
+    let unique_a =
+        "geological stratigraphy of cambrian trilobite fossils in burgess shale outcrops";
     let unique_b = "acoustic resonance inside handcrafted spruce violin soundboards and bridges";
 
     // Write 2 fragments (3 rows each = 6 physical rows).

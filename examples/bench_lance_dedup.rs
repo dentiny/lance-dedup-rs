@@ -122,7 +122,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let fuzzy_cfg = FuzzyConfig::new()
         .with_minhash(MinHashConfig::new().with_num_hashes(NUM_HASHES as usize))
-        .with_lsh(LshConfig::new(NUM_BANDS as usize, (NUM_HASHES / NUM_BANDS) as usize)?);
+        .with_lsh(LshConfig::new(
+            NUM_BANDS as usize,
+            (NUM_HASHES / NUM_BANDS) as usize,
+        )?);
     let fuzzy = FuzzyDeduplicator::new(fuzzy_cfg, HighestQuality)?;
     let baseline_decisions = fuzzy.deduplicate(&docs)?;
     let baseline_dups = baseline_decisions.iter().filter(|d| d.is_duplicate).count();

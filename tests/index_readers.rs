@@ -76,7 +76,13 @@ async fn single_segment_bands_reader_streams_sorted_postings_and_filters_deleted
     ]);
     let mut dataset = write_batch(uri, batch, WriteMode::Create).await;
     dataset
-        .create_index(&["text"], IndexType::MinHashLsh, None, &minhash_params(), true)
+        .create_index(
+            &["text"],
+            IndexType::MinHashLsh,
+            None,
+            &minhash_params(),
+            true,
+        )
         .await
         .expect("create single-segment MinHash index");
 
@@ -157,12 +163,7 @@ async fn multi_segment_s_way_merge_and_u16_signature_fetch_work_across_segments(
         WriteMode::Append,
     )
     .await;
-    let mut dataset = write_batch(
-        uri,
-        build_batch(&[(4, near_article)]),
-        WriteMode::Append,
-    )
-    .await;
+    let mut dataset = write_batch(uri, build_batch(&[(4, near_article)]), WriteMode::Append).await;
 
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 3);
@@ -248,7 +249,13 @@ async fn multi_segment_s_way_merge_and_u16_signature_fetch_work_across_segments(
 
     let sigs = fetch_signatures(
         &located,
-        &[doc_near_2, doc_shared_0, doc_shared_1, doc_shared_0, doc_unrelated_a],
+        &[
+            doc_near_2,
+            doc_shared_0,
+            doc_shared_1,
+            doc_shared_0,
+            doc_unrelated_a,
+        ],
     )
     .await
     .expect("fetch multi-segment signatures");

@@ -36,7 +36,8 @@ fn build_sample_batch() -> RecordBatch {
 
     let dup = "zero rehash corpus deduplication consumes prebuilt lance minhash lsh scalar index";
     let near = "zero rehash corpus deduplication consumes prebuilt lance minhash lsh scalar table";
-    let unique = "observational radio astronomy measures hydrogen emission lines across spiral galaxies";
+    let unique =
+        "observational radio astronomy measures hydrogen emission lines across spiral galaxies";
 
     let ids = vec![0, 1, 2, 3, 4];
     let texts = vec![dup, dup, near, unique, ""];
@@ -86,14 +87,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    let minhash_params = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
-        .with_params(&serde_json::json!({
+    let minhash_params = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh).with_params(
+        &serde_json::json!({
             "num_hashes": 64,
             "num_bands": 16,
             "shingle_size": 3,
-        }));
+        }),
+    );
     dataset
-        .create_index(&["text"], IndexType::MinHashLsh, None, &minhash_params, true)
+        .create_index(
+            &["text"],
+            IndexType::MinHashLsh,
+            None,
+            &minhash_params,
+            true,
+        )
         .await?;
 
     // Logically delete row 1 (highest quality) to verify deleted rows never win.

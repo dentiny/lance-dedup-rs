@@ -73,14 +73,22 @@ async fn facade_inspects_and_runs_end_to_end_reusable_across_datasets() {
     let ds2_str = ds2_uri.to_str().expect("utf8 ds2");
 
     let dup = "zero rehash corpus deduplication consumes prebuilt lance minhash lsh scalar index";
-    let unique = "plate tectonics subduction zones generate deep oceanic trenches and volcanic arcs";
+    let unique =
+        "plate tectonics subduction zones generate deep oceanic trenches and volcanic arcs";
 
     // Dataset 1: 2 segments, 1 duplicate pair + 1 unique + 1 deleted row.
-    write_dataset(ds1_str, corpus_batch(&[(0, dup, 0.3), (1, dup, 0.95)]), WriteMode::Create)
-        .await;
-    let mut ds1 =
-        write_dataset(ds1_str, corpus_batch(&[(2, dup, 0.7), (3, unique, 0.5)]), WriteMode::Append)
-            .await;
+    write_dataset(
+        ds1_str,
+        corpus_batch(&[(0, dup, 0.3), (1, dup, 0.95)]),
+        WriteMode::Create,
+    )
+    .await;
+    let mut ds1 = write_dataset(
+        ds1_str,
+        corpus_batch(&[(2, dup, 0.7), (3, unique, 0.5)]),
+        WriteMode::Append,
+    )
+    .await;
 
     let fragments = ds1.get_fragments();
     let params = minhash_params();
@@ -101,9 +109,12 @@ async fn facade_inspects_and_runs_end_to_end_reusable_across_datasets() {
     ds1.delete("id = 1").await.expect("delete former winner");
 
     // Dataset 2: single segment with an identical pair.
-    let mut ds2 =
-        write_dataset(ds2_str, corpus_batch(&[(0, dup, 0.8), (1, dup, 0.2)]), WriteMode::Create)
-            .await;
+    let mut ds2 = write_dataset(
+        ds2_str,
+        corpus_batch(&[(0, dup, 0.8), (1, dup, 0.2)]),
+        WriteMode::Create,
+    )
+    .await;
     ds2.create_index(&["text"], IndexType::MinHashLsh, None, &params, true)
         .await
         .expect("create ds2 index");
@@ -176,7 +187,13 @@ async fn facade_supports_custom_winner_policy() {
     )
     .await;
     dataset
-        .create_index(&["text"], IndexType::MinHashLsh, None, &minhash_params(), true)
+        .create_index(
+            &["text"],
+            IndexType::MinHashLsh,
+            None,
+            &minhash_params(),
+            true,
+        )
         .await
         .expect("create index");
 

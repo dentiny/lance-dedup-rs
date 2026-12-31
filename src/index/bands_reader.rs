@@ -158,7 +158,7 @@ impl SegmentBandCursor {
 enum MergeState {
     Empty,
     Single {
-        cursor: SegmentBandCursor,
+        cursor: Box<SegmentBandCursor>,
         peeked: Option<BandPosting>,
     },
     Multi {
@@ -219,7 +219,7 @@ impl<'a> BandsMergeReader<'a> {
         let state = match cursors.len() {
             0 => MergeState::Empty,
             1 => {
-                let mut cursor = cursors.pop().expect("single cursor exists");
+                let mut cursor = Box::new(cursors.pop().expect("single cursor exists"));
                 let peeked = cursor.next_live(live_mask, all_live).await?;
                 MergeState::Single { cursor, peeked }
             }
