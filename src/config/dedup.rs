@@ -77,7 +77,7 @@ impl LanceDedupConfig {
         input_columns.push(self.index.text_column.as_str());
         input_columns.extend(self.winner.projected_columns());
 
-        for target in self.output.all_target_columns() {
+        for target in self.output.emitted_columns() {
             if input_columns.contains(&target) {
                 return Err(LanceDedupError::invalid_config(format!(
                     "output target column '{target}' collides with an input column"

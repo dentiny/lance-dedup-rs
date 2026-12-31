@@ -57,8 +57,6 @@ pub struct OutputColumnConfig {
     /// Optional nullable `u64` audit column storing the winning representative identifier for
     /// duplicate rows (`NULL` for surviving representatives and singletons).
     pub duplicate_of_column: Option<String>,
-    /// Optional existing boolean column monotonically narrowed in place (`hygiene_pass &= selected`).
-    pub hygiene_pass_column: Option<String>,
     /// Behavior when any emitted column name already exists on the dataset.
     pub conflict_policy: ColumnConflictPolicy,
     /// Optional Lance branch name to create and write into for isolated verification before promote.
@@ -81,7 +79,6 @@ impl OutputColumnConfig {
             polarity: EmitPolarity::Selected,
             cluster_id_column: None,
             duplicate_of_column: None,
-            hygiene_pass_column: None,
             conflict_policy: ColumnConflictPolicy::Fail,
             branch: None,
         }
@@ -111,14 +108,6 @@ impl OutputColumnConfig {
         self
     }
 
-    /// Enables monotonic narrowing of an existing boolean hygiene-pass column
-    /// (`hygiene_pass &= selected`).
-    #[inline]
-    pub fn with_hygiene_pass_column(mut self, column: impl Into<String>) -> Self {
-        self.hygiene_pass_column = Some(column.into());
-        self
-    }
-
     /// Sets the conflict policy when target output columns already exist.
     #[inline]
     pub fn with_conflict_policy(mut self, policy: ColumnConflictPolicy) -> Self {
@@ -133,7 +122,7 @@ impl OutputColumnConfig {
         self
     }
 
-    /// Returns all newly emitted column names (`column_name` plus configured audit columns).
+    /// Returns all emitted column names (`column_name` plus configured audit columns).
     pub fn emitted_columns(&self) -> Vec<&str> {
         let mut cols = Vec::with_capacity(3);
         cols.push(self.column_name.as_str());
@@ -141,16 +130,6 @@ impl OutputColumnConfig {
             cols.push(col.as_str());
         }
         if let Some(ref col) = self.duplicate_of_column {
-            cols.push(col.as_str());
-        }
-        cols
-    }
-
-    /// Returns all dataset columns written or updated by this configuration, including
-    /// [`Self::hygiene_pass_column`] when configured.
-    pub fn all_target_columns(&self) -> Vec<&str> {
-        let mut cols = self.emitted_columns();
-        if let Some(ref col) = self.hygiene_pass_column {
             cols.push(col.as_str());
         }
         cols
@@ -166,12 +145,9 @@ impl OutputColumnConfig {
         if let Some(ref col) = self.duplicate_of_column {
             validate_column_name("output.duplicate_of_column", col)?;
         }
-        if let Some(ref col) = self.hygiene_pass_column {
-            validate_column_name("output.hygiene_pass_column", col)?;
-        }
 
-        let mut seen = HashSet::with_capacity(4);
-        for col in self.all_target_columns() {
+        let mut seen = HashSet::with_capacity(3);
+        for col in self.emitted_columns() {
             if !seen.insert(col) {
                 return Err(LanceDedupError::invalid_config(format!(
                     "duplicate output target column name '{col}'"

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use corpus_dedup_core::DedupDecision;
 use lance::deps::arrow_array::{
-    Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchReader, UInt64Array,
+    ArrayRef, BooleanArray, RecordBatch, RecordBatchReader, UInt64Array,
 };
 use lance::deps::arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use lance::Dataset;
@@ -17,9 +17,6 @@ use crate::error::{LanceDedupError, Result};
 
 /// Default batch size emitted by [`DecisionBatchReader`].
 pub const DEFAULT_EMIT_BATCH_ROWS: usize = 65_536;
-
-/// Maximum rows fetched per `FileFragment::take` call when reading an existing hygiene column.
-const HYGIENE_TAKE_BATCH_ROWS: usize = 16_384;
 
 /// Compact representation of live physical row offsets within one Lance fragment.
 ///
@@ -90,8 +87,6 @@ pub struct DecisionBatchReader {
     live_fragments: Vec<LiveFragmentRows>,
     decisions: Vec<DedupDecision>,
     decision_cursor: usize,
-    hygiene_values: Option<Vec<Option<bool>>>,
-    hygiene_cursor: usize,
     output: OutputColumnConfig,
     batch_size: usize,
     frag_idx: usize,
@@ -101,7 +96,7 @@ pub struct DecisionBatchReader {
 impl DecisionBatchReader {
     /// Builds the Arrow output schema implied by `output` (always anchored by `_rowaddr: UInt64`).
     pub fn output_schema(output: &OutputColumnConfig) -> SchemaRef {
-        let mut fields = Vec::with_capacity(5);
+        let mut fields = Vec::with_capacity(4);
         fields.push(Field::new(ROW_ADDR, DataType::UInt64, false));
         fields.push(Field::new(&output.column_name, DataType::Boolean, false));
         if let Some(ref col) = output.cluster_id_column {
@@ -109,9 +104,6 @@ impl DecisionBatchReader {
         }
         if let Some(ref col) = output.duplicate_of_column {
             fields.push(Field::new(col, DataType::UInt64, true));
-        }
-        if let Some(ref col) = output.hygiene_pass_column {
-            fields.push(Field::new(col, DataType::Boolean, true));
         }
         Arc::new(Schema::new(fields))
     }
@@ -137,11 +129,6 @@ impl DecisionBatchReader {
         let mut duplicate_ofs = self
             .output
             .duplicate_of_column
-            .as_ref()
-            .map(|_| Vec::with_capacity(self.batch_size));
-        let mut hygiene_out = self
-            .output
-            .hygiene_pass_column
             .as_ref()
             .map(|_| Vec::with_capacity(self.batch_size));
 
@@ -187,15 +174,6 @@ impl DecisionBatchReader {
             if let Some(ref mut dups) = duplicate_ofs {
                 dups.push(duplicate_of);
             }
-            if let Some(ref mut hout) = hygiene_out {
-                let prev = self
-                    .hygiene_values
-                    .as_ref()
-                    .and_then(|vals| vals.get(self.hygiene_cursor).copied())
-                    .flatten();
-                self.hygiene_cursor += 1;
-                hout.push(prev.map(|p| p && is_selected));
-            }
         }
 
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.schema.fields().len());
@@ -206,9 +184,6 @@ impl DecisionBatchReader {
         }
         if let Some(dups) = duplicate_ofs {
             columns.push(Arc::new(UInt64Array::from(dups)) as ArrayRef);
-        }
-        if let Some(hout) = hygiene_out {
-            columns.push(Arc::new(BooleanArray::from(hout)) as ArrayRef);
         }
 
         RecordBatch::try_new(self.schema.clone(), columns).map(Some)
@@ -249,12 +224,6 @@ pub async fn build_decision_batch_reader(
     }
 
     let live_fragments = collect_live_fragments(dataset).await?;
-    let hygiene_values = if let Some(ref hygiene_col) = output.hygiene_pass_column {
-        Some(read_hygiene_column(dataset, &live_fragments, hygiene_col).await?)
-    } else {
-        None
-    };
-
     let mut sorted_decisions = decisions.to_vec();
     if !sorted_decisions.is_sorted_by_key(|d| d.doc_id) {
         sorted_decisions.sort_unstable_by_key(|d| d.doc_id);
@@ -265,8 +234,6 @@ pub async fn build_decision_batch_reader(
         live_fragments,
         decisions: sorted_decisions,
         decision_cursor: 0,
-        hygiene_values,
-        hygiene_cursor: 0,
         output: output.clone(),
         batch_size,
         frag_idx: 0,
@@ -279,28 +246,13 @@ pub async fn build_decision_batch_reader(
 /// existing text or payload data files.
 ///
 /// - Enforces [`ColumnConflictPolicy::Fail`] before mutating the dataset.
-/// - Supports optional audit columns (`cluster_id_column`, `duplicate_of_column`) and monotonic
-///   narrowing of `hygiene_pass_column` (`hygiene_pass &= selected`).
+/// - Supports optional audit columns (`cluster_id_column`, `duplicate_of_column`).
 pub async fn emit_dedup_columns(
     dataset: &mut Dataset,
     decisions: &[DedupDecision],
     output: &OutputColumnConfig,
 ) -> Result<EmitResult> {
     output.validate()?;
-
-    if let Some(ref hygiene_col) = output.hygiene_pass_column {
-        let Some(field) = dataset.schema().field(hygiene_col) else {
-            return Err(LanceDedupError::MissingColumn {
-                column: hygiene_col.clone(),
-            });
-        };
-        if field.data_type() != DataType::Boolean {
-            return Err(LanceDedupError::invalid_config(format!(
-                "hygiene_pass_column '{hygiene_col}' must have Boolean type, got {:?}",
-                field.data_type()
-            )));
-        }
-    }
 
     let existing_emitted: Vec<String> = output
         .emitted_columns()
@@ -315,14 +267,7 @@ pub async fn emit_dedup_columns(
         });
     }
 
-    // Collect live fragments and existing hygiene column from the source snapshot before mutation.
     let live_fragments = collect_live_fragments(dataset).await?;
-    let hygiene_values = if let Some(ref hygiene_col) = output.hygiene_pass_column {
-        Some(read_hygiene_column(dataset, &live_fragments, hygiene_col).await?)
-    } else {
-        None
-    };
-
     let mut sorted_decisions = decisions.to_vec();
     if !sorted_decisions.is_sorted_by_key(|d| d.doc_id) {
         sorted_decisions.sort_unstable_by_key(|d| d.doc_id);
@@ -336,8 +281,6 @@ pub async fn emit_dedup_columns(
         live_fragments,
         decisions: sorted_decisions,
         decision_cursor: 0,
-        hygiene_values,
-        hygiene_cursor: 0,
         output: output.clone(),
         batch_size: DEFAULT_EMIT_BATCH_ROWS,
         frag_idx: 0,
@@ -359,13 +302,9 @@ pub async fn emit_dedup_columns(
         None => dataset,
     };
 
-    // Metadata-only drop for columns being overwritten or narrowed in place.
-    let mut cols_to_drop: Vec<String> = existing_emitted;
-    if let Some(ref hygiene_col) = output.hygiene_pass_column {
-        cols_to_drop.push(hygiene_col.clone());
-    }
-    if !cols_to_drop.is_empty() {
-        let drop_refs: Vec<&str> = cols_to_drop.iter().map(String::as_str).collect();
+    // Metadata-only drop for columns being overwritten.
+    if !existing_emitted.is_empty() {
+        let drop_refs: Vec<&str> = existing_emitted.iter().map(String::as_str).collect();
         target.drop_columns(&drop_refs).await?;
     }
 
@@ -373,7 +312,7 @@ pub async fn emit_dedup_columns(
     target.merge(reader, ROW_ADDR, ROW_ADDR).await?;
 
     let written_columns = output
-        .all_target_columns()
+        .emitted_columns()
         .into_iter()
         .map(str::to_string)
         .collect();
@@ -430,61 +369,6 @@ async fn collect_live_fragments(dataset: &Dataset) -> Result<Vec<LiveFragmentRow
     }
 
     Ok(out)
-}
-
-/// Reads an existing boolean `hygiene_pass` column aligned in exact `live_fragments` order.
-async fn read_hygiene_column(
-    dataset: &Dataset,
-    live_fragments: &[LiveFragmentRows],
-    column_name: &str,
-) -> Result<Vec<Option<bool>>> {
-    let projection = dataset.schema().project(&[column_name])?;
-    let total_rows: usize = live_fragments.iter().map(LiveFragmentRows::len).sum();
-    let mut values = Vec::with_capacity(total_rows);
-
-    for live_frag in live_fragments {
-        let frag_id = live_frag.fragment_id();
-        let frag_len = live_frag.len();
-        if frag_len == 0 {
-            continue;
-        }
-        let fragment = dataset.get_fragment(frag_id as usize).ok_or_else(|| {
-            LanceDedupError::invalid_index_format(format!(
-                "fragment {frag_id} disappeared while reading '{column_name}'"
-            ))
-        })?;
-
-        let mut start = 0;
-        while start < frag_len {
-            let end = (start + HYGIENE_TAKE_BATCH_ROWS).min(frag_len);
-            let offsets: Vec<u32> = (start..end).map(|pos| live_frag.offset_at(pos)).collect();
-            let batch = fragment.take(&offsets, &projection).await?;
-            let col = batch.column_by_name(column_name).ok_or_else(|| {
-                LanceDedupError::MissingColumn {
-                    column: column_name.to_string(),
-                }
-            })?;
-            let bool_arr = col
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| {
-                    LanceDedupError::invalid_config(format!(
-                        "hygiene_pass_column '{column_name}' must be Boolean"
-                    ))
-                })?;
-
-            for row in 0..bool_arr.len() {
-                if bool_arr.is_null(row) {
-                    values.push(None);
-                } else {
-                    values.push(Some(bool_arr.value(row)));
-                }
-            }
-            start = end;
-        }
-    }
-
-    Ok(values)
 }
 
 /// Computes `(total_live_rows, selected_rows, duplicate_rows)` across all active fragments.

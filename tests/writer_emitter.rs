@@ -7,8 +7,7 @@ use lance::dataset::{WriteMode, WriteParams};
 use lance::deps::arrow_array::cast::AsArray;
 use lance::deps::arrow_array::types::Int32Type;
 use lance::deps::arrow_array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
-    StringArray,
+    Array, ArrayRef, Float32Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
 };
 use lance::deps::arrow_schema::{DataType, Field, Schema};
 use lance::index::DatasetIndexExt;
@@ -29,15 +28,13 @@ fn table_schema() -> Arc<Schema> {
         Field::new("id", DataType::Int32, false),
         Field::new("text", DataType::Utf8, false),
         Field::new("quality", DataType::Float32, false),
-        Field::new("hygiene_pass", DataType::Boolean, true),
     ]))
 }
 
-fn build_table_batch(rows: &[(i32, &str, f32, Option<bool>)]) -> RecordBatch {
-    let ids: Vec<i32> = rows.iter().map(|(id, _, _, _)| *id).collect();
-    let texts: Vec<&str> = rows.iter().map(|(_, text, _, _)| *text).collect();
-    let scores: Vec<f32> = rows.iter().map(|(_, _, q, _)| *q).collect();
-    let hygiene: Vec<Option<bool>> = rows.iter().map(|(_, _, _, h)| *h).collect();
+fn build_table_batch(rows: &[(i32, &str, f32)]) -> RecordBatch {
+    let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
+    let texts: Vec<&str> = rows.iter().map(|(_, text, _)| *text).collect();
+    let scores: Vec<f32> = rows.iter().map(|(_, _, q)| *q).collect();
 
     RecordBatch::try_new(
         table_schema(),
@@ -45,7 +42,6 @@ fn build_table_batch(rows: &[(i32, &str, f32, Option<bool>)]) -> RecordBatch {
             Arc::new(Int32Array::from(ids)) as ArrayRef,
             Arc::new(StringArray::from(texts)) as ArrayRef,
             Arc::new(Float32Array::from(scores)) as ArrayRef,
-            Arc::new(BooleanArray::from(hygiene)) as ArrayRef,
         ],
     )
     .expect("build table batch")
@@ -95,10 +91,10 @@ async fn emit_adds_columns_without_rewriting_text_and_enforces_conflict_policy()
     let unique = "astronomical spectroscopy reveals chemical composition of distant exoplanet atmospheres";
 
     let batch = build_table_batch(&[
-        (0, dup, 0.4, Some(true)),
-        (1, dup, 0.9, Some(true)),
-        (2, unique, 0.7, Some(false)),
-        (3, "", 0.1, Some(true)), // Tokenless row: omitted from MinHash, must remain selected.
+        (0, dup, 0.4),
+        (1, dup, 0.9),
+        (2, unique, 0.7),
+        (3, "", 0.1), // Tokenless row: omitted from MinHash, must remain selected.
     ]);
     let mut dataset = write_dataset(ds_uri_str, batch, WriteMode::Create).await;
     create_minhash_index(&mut dataset).await;
@@ -130,11 +126,10 @@ async fn emit_adds_columns_without_rewriting_text_and_enforces_conflict_policy()
     let streamed_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(streamed_rows, 4);
 
-    // 2. Non-destructive emit with audit columns and monotonic hygiene narrowing.
+    // 2. Non-destructive emit with audit columns.
     let output_cfg = OutputColumnConfig::selected("selected")
         .with_cluster_id_column("dedup_cluster_id")
-        .with_duplicate_of_column("duplicate_of")
-        .with_hygiene_pass_column("hygiene_pass");
+        .with_duplicate_of_column("duplicate_of");
 
     let emit_res = emit_dedup_columns(&mut dataset, &cluster.decisions, &output_cfg)
         .await
@@ -152,7 +147,7 @@ async fn emit_adds_columns_without_rewriting_text_and_enforces_conflict_policy()
     let mut scan = dataset.scan();
     scan.filter("selected = true")
         .expect("filter")
-        .project(&["id", "selected", "hygiene_pass", "duplicate_of"])
+        .project(&["id", "selected", "duplicate_of"])
         .expect("project");
     let selected_batch = scan.try_into_batch().await.expect("scan selected rows");
     assert_eq!(selected_batch.num_rows(), 3);
@@ -165,17 +160,16 @@ async fn emit_adds_columns_without_rewriting_text_and_enforces_conflict_policy()
     selected_ids.sort_unstable();
     assert_eq!(selected_ids, vec![1, 2, 3]);
 
-    // Verify row 0 (duplicate) had hygiene_pass monotonically narrowed from true -> false.
+    // Verify row 0 (duplicate) has selected = false and non-null duplicate_of.
     let mut dup_scan = dataset.scan();
     dup_scan
         .filter("id = 0")
         .expect("filter dup")
-        .project(&["selected", "hygiene_pass", "duplicate_of"])
+        .project(&["selected", "duplicate_of"])
         .expect("project dup");
     let dup_batch = dup_scan.try_into_batch().await.expect("scan dup row");
     assert_eq!(dup_batch.num_rows(), 1);
     assert!(!dup_batch["selected"].as_boolean().value(0));
-    assert!(!dup_batch["hygiene_pass"].as_boolean().value(0));
     assert!(!dup_batch["duplicate_of"].is_null(0));
 
     // 3. Re-emitting onto existing `selected` column with Fail policy must fail closed.
@@ -212,7 +206,7 @@ async fn emit_supports_branch_isolation_leaving_main_untouched() {
     let ds_uri_str = ds_uri.to_str().expect("utf8 ds uri");
 
     let dup = "branch isolation lets teams validate deduplication results before promoting to main";
-    let batch = build_table_batch(&[(0, dup, 0.2, Some(true)), (1, dup, 0.8, Some(true))]);
+    let batch = build_table_batch(&[(0, dup, 0.2), (1, dup, 0.8)]);
     let mut dataset = write_dataset(ds_uri_str, batch, WriteMode::Create).await;
     create_minhash_index(&mut dataset).await;
 
@@ -266,9 +260,9 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
     write_dataset(
         ds_uri_str,
         build_table_batch(&[
-            (0, dup, 0.4, Some(true)),
-            (1, dup, 0.99, Some(true)), // Highest quality, will be deleted before dedup.
-            (2, unique_a, 0.6, Some(true)),
+            (0, dup, 0.4),
+            (1, dup, 0.99), // Highest quality, will be deleted before dedup.
+            (2, unique_a, 0.6),
         ]),
         WriteMode::Create,
     )
@@ -276,9 +270,9 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
     let mut dataset = write_dataset(
         ds_uri_str,
         build_table_batch(&[
-            (3, dup, 0.8, Some(true)), // Becomes surviving winner after id=1 is deleted.
-            (4, unique_b, 0.5, Some(true)), // Will be deleted before dedup.
-            (5, "", 0.1, Some(true)),       // Tokenless live row: stays selected.
+            (3, dup, 0.8),      // Becomes surviving winner after id=1 is deleted.
+            (4, unique_b, 0.5), // Will be deleted before dedup.
+            (5, "", 0.1),       // Tokenless live row: stays selected.
         ]),
         WriteMode::Append,
     )
@@ -306,8 +300,7 @@ async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
 
     let output_cfg = OutputColumnConfig::selected("selected")
         .with_cluster_id_column("dedup_cluster_id")
-        .with_duplicate_of_column("duplicate_of")
-        .with_hygiene_pass_column("hygiene_pass");
+        .with_duplicate_of_column("duplicate_of");
 
     // Stream reader emits exactly the 4 live rows with non-null `selected: Boolean`.
     let reader = build_decision_batch_reader(&dataset, &cluster.decisions, &output_cfg, 64)
