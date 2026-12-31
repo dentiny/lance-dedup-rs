@@ -1,5 +1,5 @@
-//! Non-destructive Arrow `RecordBatch` emission, Lance column evolution, branch isolation,
-//! `BITMAP` indexing, and zero-copy selection views.
+//! Non-destructive Arrow `RecordBatch` emission, Lance column evolution, branch isolation, and
+//! zero-copy selection views.
 
 pub mod emitter;
 pub mod selection_view;

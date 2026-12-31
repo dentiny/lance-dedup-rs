@@ -1,5 +1,5 @@
-//! Integration tests for non-destructive column emission, branch isolation, BITMAP indexing,
-//! column conflict protection, streaming Arrow `RecordBatchReader`, and zero-copy selection views.
+//! Integration tests for non-destructive column emission, branch isolation, column conflict
+//! protection, streaming Arrow `RecordBatchReader`, and zero-copy selection views.
 
 use std::sync::Arc;
 
@@ -86,7 +86,7 @@ fn text_data_file_paths(dataset: &Dataset) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn emit_adds_columns_without_rewriting_text_supports_bitmap_conflict_and_selection_view() {
+async fn emit_adds_columns_without_rewriting_text_supports_conflict_and_selection_view() {
     let dir = tempdir().expect("tempdir");
     let ds_uri = dir.path().join("corpus.lance");
     let ds_uri_str = ds_uri.to_str().expect("utf8 ds uri");
@@ -132,12 +132,11 @@ async fn emit_adds_columns_without_rewriting_text_supports_bitmap_conflict_and_s
     let streamed_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(streamed_rows, 4);
 
-    // 2. Non-destructive emit with BITMAP index, audit columns, hygiene narrowing, and selection view.
+    // 2. Non-destructive emit with audit columns, hygiene narrowing, and selection view.
     let output_cfg = OutputColumnConfig::selected("selected")
         .with_cluster_id_column("dedup_cluster_id")
         .with_duplicate_of_column("duplicate_of")
         .with_hygiene_pass_column("hygiene_pass")
-        .with_bitmap_index(true)
         .with_selection_view_uri(view_uri_str);
 
     let emit_res = emit_dedup_columns(&mut dataset, "text", &cluster.decisions, &output_cfg)
@@ -146,14 +145,13 @@ async fn emit_adds_columns_without_rewriting_text_supports_bitmap_conflict_and_s
     assert_eq!(emit_res.total_live_rows, 4);
     assert_eq!(emit_res.selected_rows, 3);
     assert_eq!(emit_res.duplicate_rows, 1);
-    assert!(emit_res.bitmap_index_created);
     assert_gt!(emit_res.dataset_version, 1);
 
     // Prove original `text` data files were NEVER rewritten!
     let text_files_after = text_data_file_paths(&dataset);
     assert_eq!(text_files_after, text_files_before);
 
-    // Query back using `WHERE selected = true` (served with BITMAP scalar index present).
+    // Query back using `WHERE selected = true`.
     let mut scan = dataset.scan();
     scan.filter("selected = true")
         .expect("filter")
@@ -182,17 +180,6 @@ async fn emit_adds_columns_without_rewriting_text_supports_bitmap_conflict_and_s
     assert!(!dup_batch["selected"].as_boolean().value(0));
     assert!(!dup_batch["hygiene_pass"].as_boolean().value(0));
     assert!(!dup_batch["duplicate_of"].is_null(0));
-
-    // Verify BITMAP index exists on `selected`.
-    let indices = dataset.load_indices().await.expect("load indices");
-    let selected_field_id = dataset
-        .schema()
-        .field("selected")
-        .expect("selected field")
-        .id;
-    assert!(indices
-        .iter()
-        .any(|idx| idx.fields.contains(&selected_field_id)));
 
     // Verify selection view Lance dataset + JSON receipt.
     let sv = emit_res.selection_view.expect("selection view result");
@@ -297,4 +284,112 @@ async fn emit_supports_branch_isolation_leaving_main_untouched() {
         .expect("filter branch");
     let kept = branch_scan.try_into_batch().await.expect("scan branch");
     assert_eq!(kept.num_rows(), 1);
+}
+
+#[tokio::test]
+async fn emit_aligns_correctly_when_dataset_has_deleted_rows() {
+    let dir = tempdir().expect("tempdir");
+    let ds_uri = dir.path().join("with_deletes.lance");
+    let ds_uri_str = ds_uri.to_str().expect("utf8 ds uri");
+    let view_uri = dir.path().join("with_deletes_view.lance");
+    let view_uri_str = view_uri.to_str().expect("utf8 view uri");
+
+    let dup = "deletion vector alignment test ensures deleted physical rows stay masked on merge";
+    let unique_a = "geological stratigraphy of cambrian trilobite fossils in burgess shale outcrops";
+    let unique_b = "acoustic resonance inside handcrafted spruce violin soundboards and bridges";
+
+    // Write 2 fragments (3 rows each = 6 physical rows).
+    write_dataset(
+        ds_uri_str,
+        build_table_batch(&[
+            (0, dup, 0.4, Some(true)),
+            (1, dup, 0.99, Some(true)), // Highest quality, will be deleted before dedup!
+            (2, unique_a, 0.6, Some(true)),
+        ]),
+        WriteMode::Create,
+    )
+    .await;
+    let mut dataset = write_dataset(
+        ds_uri_str,
+        build_table_batch(&[
+            (3, dup, 0.8, Some(true)), // Should become the surviving winner after id=1 is deleted.
+            (4, unique_b, 0.5, Some(true)), // Will be deleted before dedup.
+            (5, "", 0.1, Some(true)),       // Tokenless live row: stays selected.
+        ]),
+        WriteMode::Append,
+    )
+    .await;
+    create_minhash_index(&mut dataset).await;
+
+    // Delete one row in each fragment (physical offset 1 in frag 0, physical offset 1 in frag 1).
+    dataset
+        .delete("id IN (1, 4)")
+        .await
+        .expect("delete rows 1 and 4");
+
+    let text_files_before = text_data_file_paths(&dataset);
+    let located = locate_minhash_index(&dataset, &IndexConfig::new("text"))
+        .await
+        .expect("locate with deletes");
+    let cluster = cluster_minhash_index(
+        &dataset,
+        &located,
+        &ClusterConfig::new(),
+        &WinnerConfig::highest_quality("quality"),
+    )
+    .await
+    .expect("cluster with deletes");
+
+    let output_cfg = OutputColumnConfig::selected("selected")
+        .with_cluster_id_column("dedup_cluster_id")
+        .with_duplicate_of_column("duplicate_of")
+        .with_hygiene_pass_column("hygiene_pass")
+        .with_selection_view_uri(view_uri_str);
+
+    // Stream reader emits exactly the 4 live rows with non-null `selected: Boolean`.
+    let reader = build_decision_batch_reader(&dataset, &cluster.decisions, &output_cfg, 64)
+        .await
+        .expect("build reader with deletes");
+    let streamed: Vec<RecordBatch> = reader
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("collect streamed batches");
+    let streamed_rows: usize = streamed.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(streamed_rows, 4);
+    for b in &streamed {
+        assert_eq!(b["selected"].null_count(), 0);
+    }
+
+    // Emit columns non-destructively onto the dataset containing deletion vectors.
+    let emit_res = emit_dedup_columns(&mut dataset, "text", &cluster.decisions, &output_cfg)
+        .await
+        .expect("emit with deletes");
+    assert_eq!(emit_res.total_live_rows, 4);
+    assert_eq!(emit_res.selected_rows, 3);
+    assert_eq!(emit_res.duplicate_rows, 1);
+    assert_eq!(text_data_file_paths(&dataset), text_files_before);
+
+    // Scan back all live rows: only {0, 2, 3, 5} exist; {2, 3, 5} are selected; {0} is duplicate.
+    assert_eq!(dataset.count_rows(None).await.expect("count live rows"), 4);
+
+    let mut sel_scan = dataset.scan();
+    sel_scan
+        .filter("selected = true")
+        .expect("filter selected")
+        .project(&["id", "selected"])
+        .expect("project");
+    let sel_batch = sel_scan.try_into_batch().await.expect("scan selected");
+    assert_eq!(sel_batch["selected"].null_count(), 0);
+    let mut sel_ids: Vec<i32> = sel_batch["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec();
+    sel_ids.sort_unstable();
+    assert_eq!(sel_ids, vec![2, 3, 5]);
+
+    // Verify selection view reflects only live selected rows across both fragments (1 + 2 = 3).
+    let sv = emit_res.selection_view.expect("selection view");
+    assert_eq!(sv.receipt.total_live_rows, 4);
+    assert_eq!(sv.receipt.selected_rows, 3);
+    assert_eq!(sv.receipt.duplicate_rows, 1);
+    assert_eq!(sv.receipt.fragment_count, 2);
 }

@@ -1,6 +1,6 @@
 //! Non-destructive `_rowaddr`-aligned Arrow `RecordBatch` streaming and Lance column emission,
-//! with optional branch isolation, conflict protection, `BITMAP` scalar indexing, and zero-copy
-//! selection-view materialization.
+//! with optional branch isolation, conflict protection, and zero-copy selection-view
+//! materialization.
 
 use std::sync::Arc;
 
@@ -9,12 +9,9 @@ use lance::deps::arrow_array::{
     Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchReader, UInt64Array,
 };
 use lance::deps::arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
-use lance::index::DatasetIndexExt;
 use lance::Dataset;
 use lance_core::utils::address::RowAddress;
 use lance_core::ROW_ADDR;
-use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_index::IndexType;
 
 use crate::config::{ColumnConflictPolicy, OutputColumnConfig};
 use crate::error::{LanceDedupError, Result};
@@ -71,7 +68,7 @@ impl LiveFragmentRows {
 /// Summary counts and provenance returned by [`emit_dedup_columns`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmitResult {
-    /// Dataset version committed after emitting columns (and optional BITMAP index).
+    /// Dataset version committed after emitting columns.
     pub dataset_version: u64,
     /// Branch name written to when branch isolation was configured (`None` for in-place write).
     pub branch: Option<String>,
@@ -83,8 +80,6 @@ pub struct EmitResult {
     pub duplicate_rows: u64,
     /// Columns written or updated on the target dataset.
     pub written_columns: Vec<String>,
-    /// Whether a `BITMAP` scalar index was created on the primary boolean column.
-    pub bitmap_index_created: bool,
     /// Accompanying zero-copy selection view output when `selection_view_uri` was configured.
     pub selection_view: Option<SelectionViewResult>,
 }
@@ -289,8 +284,8 @@ pub async fn build_decision_batch_reader(
 ///
 /// - Enforces [`ColumnConflictPolicy::Fail`] before mutating the dataset.
 /// - Supports optional audit columns (`cluster_id_column`, `duplicate_of_column`), monotonic
-///   narrowing of `hygiene_pass_column` (`hygiene_pass &= selected`), automatic `BITMAP` scalar
-///   indexing, and optional zero-copy selection-view materialization.
+///   narrowing of `hygiene_pass_column` (`hygiene_pass &= selected`), and optional zero-copy
+///   selection-view materialization.
 pub async fn emit_dedup_columns(
     dataset: &mut Dataset,
     text_column: &str,
@@ -383,19 +378,6 @@ pub async fn emit_dedup_columns(
     // Non-destructive column evolution joined on physical `_rowaddr` (never rewrites text files).
     target.merge(reader, ROW_ADDR, ROW_ADDR).await?;
 
-    if output.create_bitmap_index {
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
-        target
-            .create_index(
-                &[output.column_name.as_str()],
-                IndexType::Bitmap,
-                None,
-                &params,
-                true,
-            )
-            .await?;
-    }
-
     let selection_view = if let Some(ref view_uri) = output.selection_view_uri {
         Some(write_selection_view(target, text_column, &sorted_decisions, view_uri).await?)
     } else {
@@ -415,7 +397,6 @@ pub async fn emit_dedup_columns(
         selected_rows,
         duplicate_rows,
         written_columns,
-        bitmap_index_created: output.create_bitmap_index,
         selection_view,
     })
 }

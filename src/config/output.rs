@@ -63,8 +63,6 @@ pub struct OutputColumnConfig {
     pub conflict_policy: ColumnConflictPolicy,
     /// Optional Lance branch name to create and write into for isolated verification before promote.
     pub branch: Option<String>,
-    /// Whether to automatically create a `BITMAP` scalar index on [`Self::column_name`].
-    pub create_bitmap_index: bool,
     /// Optional destination URI for materializing a zero-copy row-selection view
     /// `(fragment_id, row_offsets, row_count)` plus an immutable JSON receipt.
     pub selection_view_uri: Option<String>,
@@ -89,7 +87,6 @@ impl OutputColumnConfig {
             hygiene_pass_column: None,
             conflict_policy: ColumnConflictPolicy::Fail,
             branch: None,
-            create_bitmap_index: false,
             selection_view_uri: None,
         }
     }
@@ -137,13 +134,6 @@ impl OutputColumnConfig {
     #[inline]
     pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
         self.branch = Some(branch.into());
-        self
-    }
-
-    /// Toggles automatic creation of a `BITMAP` scalar index on [`Self::column_name`].
-    #[inline]
-    pub fn with_bitmap_index(mut self, create_bitmap_index: bool) -> Self {
-        self.create_bitmap_index = create_bitmap_index;
         self
     }
 
