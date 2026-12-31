@@ -15,7 +15,7 @@ use lance_index::IndexType;
 use more_asserts::assert_gt;
 use tempfile::tempdir;
 
-use lance_dedup_rs::{locate_minhash_index, IndexConfig, LanceDedupError, PartialCoveragePolicy};
+use lance_dedup_rs::{locate_minhash_index, IndexConfig, LanceDedupError};
 
 fn sample_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -84,13 +84,13 @@ async fn locate_fails_closed_when_column_or_minhash_index_is_missing() {
 }
 
 #[tokio::test]
-async fn locate_validates_segments_coverage_policy_and_deletion_vectors() {
+async fn locate_validates_segments_live_mask_fast_path_and_partial_coverage() {
     let dir = tempdir().expect("tempdir");
     let uri = dir.path().to_str().expect("utf8 path");
     let mut dataset = write_dataset(uri, sample_batch(0..10), WriteMode::Create).await;
     create_minhash_index(&mut dataset).await;
 
-    // Fully covered index with all rows live.
+    // Fully covered index with no deletions uses the zero-allocation AllLive fast path.
     let located = locate_minhash_index(&dataset, &IndexConfig::new("text"))
         .await
         .expect("locate valid MinHash index");
@@ -101,7 +101,7 @@ async fn locate_validates_segments_coverage_policy_and_deletion_vectors() {
     assert_eq!(located.total_indexed_docs(), 10);
     assert_eq!(located.live_indexed_docs(), 10);
     assert_eq!(located.deleted_indexed_docs(), 0);
-    assert!(located.uncovered_fragment_ids.is_empty());
+    assert!(located.live_mask.all_live_fast_path());
     assert_gt!(located.segments[0].num_band_rows, 0);
 
     for global_idx in 0..10_u32 {
@@ -110,7 +110,7 @@ async fn locate_validates_segments_coverage_policy_and_deletion_vectors() {
         assert_eq!(located.global_doc_idx(0, global_idx), Some(global_idx));
     }
 
-    // Delete two rows and verify the live mask filters out exactly those physical offsets.
+    // Delete two rows and verify the bitset activates and masks out exactly those offsets.
     dataset
         .delete("id IN (1, 3)")
         .await
@@ -121,6 +121,7 @@ async fn locate_validates_segments_coverage_policy_and_deletion_vectors() {
     assert_eq!(after_delete.total_indexed_docs(), 10);
     assert_eq!(after_delete.live_indexed_docs(), 8);
     assert_eq!(after_delete.deleted_indexed_docs(), 2);
+    assert!(!after_delete.live_mask.all_live_fast_path());
 
     for global_idx in 0..10_u32 {
         let addr = RowAddress::from(after_delete.row_addr(global_idx).expect("row addr"));
@@ -128,7 +129,7 @@ async fn locate_validates_segments_coverage_policy_and_deletion_vectors() {
         assert_eq!(after_delete.is_live(global_idx), expected_live);
     }
 
-    // Append an unindexed fragment: Fail policy rejects; KeepUncovered proceeds.
+    // Appending an unindexed fragment fails closed immediately with UncoveredFragments.
     let dataset = write_dataset(uri, sample_batch(10..15), WriteMode::Append).await;
     let fail_res = locate_minhash_index(&dataset, &IndexConfig::new("text")).await;
     assert!(matches!(
@@ -136,14 +137,4 @@ async fn locate_validates_segments_coverage_policy_and_deletion_vectors() {
         Err(LanceDedupError::UncoveredFragments { ref uncovered_fragment_ids, .. })
             if uncovered_fragment_ids == &[1]
     ));
-
-    let keep_cfg =
-        IndexConfig::new("text").with_coverage_policy(PartialCoveragePolicy::KeepUncovered);
-    let keep_res = locate_minhash_index(&dataset, &keep_cfg)
-        .await
-        .expect("keep uncovered fragments");
-    assert_eq!(keep_res.uncovered_fragment_ids, vec![1]);
-    assert_eq!(keep_res.total_fragments, 2);
-    assert_eq!(keep_res.live_indexed_docs(), 8);
-    assert_eq!(keep_res.deleted_indexed_docs(), 2);
 }

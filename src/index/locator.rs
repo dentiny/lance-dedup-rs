@@ -26,7 +26,7 @@ use lance_index::IndexCriteria;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::config::{IndexConfig, PartialCoveragePolicy};
+use crate::config::IndexConfig;
 use crate::error::{LanceDedupError, Result};
 use crate::index::live_mask::LiveRowMask;
 
@@ -85,10 +85,8 @@ pub struct LocatedMinHashIndex {
     pub segments: Vec<MinHashSegment>,
     /// Dense mapping `global_doc_idx -> _rowaddr` across all segments.
     pub doc_row_addrs: Vec<u64>,
-    /// Bitmask indicating which global document indices correspond to currently live rows.
+    /// Live-row mask indicating which global document indices are currently live.
     pub live_mask: LiveRowMask,
-    /// Sorted IDs of active fragments not covered by any segment of this index.
-    pub uncovered_fragment_ids: Vec<u32>,
     /// Total number of active fragments in the dataset snapshot.
     pub total_fragments: usize,
 }
@@ -175,8 +173,9 @@ impl FragmentLiveState {
 }
 
 /// Locates and validates the MinHash LSH scalar index on `config.text_column`, verifies segment
-/// parameter consistency and fragment coverage, opens every segment's `bands.lance` and
-/// `signatures.lance` readers, and builds the dense `_rowaddr` map and live-row mask.
+/// parameter consistency and full fragment coverage (fail-closed), opens every segment's
+/// `bands.lance` and `signatures.lance` readers, and builds the dense `_rowaddr` map and
+/// live-row mask (zero-cost when no deletions exist).
 pub async fn locate_minhash_index(
     dataset: &Dataset,
     config: &IndexConfig,
@@ -216,19 +215,18 @@ pub async fn locate_minhash_index(
         validate_segment_consistency(&config.text_column, &segments_meta)?;
 
     let unindexed = dataset.unindexed_fragments(&index_name).await?;
-    let mut uncovered_fragment_ids = Vec::with_capacity(unindexed.len());
-    for fragment in unindexed {
-        let frag_id = u32::try_from(fragment.id).map_err(|_| {
-            LanceDedupError::invalid_index_format(format!(
-                "fragment id {} does not fit in u32",
-                fragment.id
-            ))
-        })?;
-        uncovered_fragment_ids.push(frag_id);
-    }
-    uncovered_fragment_ids.sort_unstable();
-
-    if !uncovered_fragment_ids.is_empty() && config.coverage_policy == PartialCoveragePolicy::Fail {
+    if !unindexed.is_empty() {
+        let mut uncovered_fragment_ids = Vec::with_capacity(unindexed.len());
+        for fragment in unindexed {
+            let frag_id = u32::try_from(fragment.id).map_err(|_| {
+                LanceDedupError::invalid_index_format(format!(
+                    "fragment id {} does not fit in u32",
+                    fragment.id
+                ))
+            })?;
+            uncovered_fragment_ids.push(frag_id);
+        }
+        uncovered_fragment_ids.sort_unstable();
         return Err(LanceDedupError::UncoveredFragments {
             text_column: config.text_column.clone(),
             uncovered_fragment_ids,
@@ -236,11 +234,15 @@ pub async fn locate_minhash_index(
     }
 
     let total_fragments = dataset.fragments().len();
-    let frag_live_map = load_fragment_live_states(dataset).await?;
+    let frag_live_map = if all_indexed_fragments_clean(dataset, &segments_meta) {
+        None
+    } else {
+        Some(load_fragment_live_states(dataset).await?)
+    };
 
     let mut segments = Vec::with_capacity(segments_meta.len());
     let mut doc_row_addrs = Vec::new();
-    let mut live_mask = LiveRowMask::with_capacity(0);
+    let mut live_mask = LiveRowMask::default();
     let mut total_docs: usize = 0;
 
     for seg_meta in &segments_meta {
@@ -271,7 +273,7 @@ pub async fn locate_minhash_index(
                 seg_meta.uuid,
                 signatures_reader.as_ref(),
                 seg_num_docs,
-                &frag_live_map,
+                frag_live_map.as_ref(),
                 &mut doc_row_addrs,
                 &mut live_mask,
             )
@@ -290,6 +292,10 @@ pub async fn locate_minhash_index(
         });
     }
 
+    if frag_live_map.is_none() {
+        live_mask = LiveRowMask::all_live(total_docs);
+    }
+
     Ok(LocatedMinHashIndex {
         index_name,
         text_column: config.text_column.clone(),
@@ -298,8 +304,32 @@ pub async fn locate_minhash_index(
         segments,
         doc_row_addrs,
         live_mask,
-        uncovered_fragment_ids,
         total_fragments,
+    })
+}
+
+/// Returns `true` when every fragment referenced by every segment is active in the manifest and
+/// has no deletion file, allowing the locator to skip all deletion-vector I/O and per-row mask
+/// evaluation.
+fn all_indexed_fragments_clean(
+    dataset: &Dataset,
+    segments_meta: &[lance::table::format::IndexMetadata],
+) -> bool {
+    let active_clean: HashMap<u32, bool> = dataset
+        .fragments()
+        .iter()
+        .filter_map(|frag| {
+            let frag_id = u32::try_from(frag.id).ok()?;
+            Some((frag_id, frag.deletion_file.is_none()))
+        })
+        .collect();
+
+    segments_meta.iter().all(|seg| {
+        seg.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+            bitmap
+                .iter()
+                .all(|frag_id| active_clean.get(&frag_id).copied().unwrap_or(false))
+        })
     })
 }
 
@@ -380,7 +410,11 @@ async fn load_fragment_live_states(dataset: &Dataset) -> Result<HashMap<u32, Fra
                 "fragment {frag_id} physical row count does not fit in u32"
             ))
         })?;
-        let deletion_vector = fragment.get_deletion_vector().await?;
+        let deletion_vector = if fragment.metadata().deletion_file.is_some() {
+            fragment.get_deletion_vector().await?
+        } else {
+            None
+        };
         map.insert(
             frag_id,
             FragmentLiveState {
@@ -469,12 +503,13 @@ fn parse_optional_u32_meta(
 }
 
 /// Sequentially projects only `_rowaddr` from `signatures.lance` in bounded batches, appending
-/// each row address and its deletion-vector liveness flag into `doc_row_addrs` and `live_mask`.
+/// row addresses into `doc_row_addrs`. When `frag_live_map` is `None`, skips all per-row liveness
+/// checks in favor of the zero-cost `AllLive` fast path.
 async fn read_segment_row_addrs(
     seg_uuid: Uuid,
     signatures_reader: &dyn IndexReader,
     seg_num_docs: usize,
-    frag_live_map: &HashMap<u32, FragmentLiveState>,
+    frag_live_map: Option<&HashMap<u32, FragmentLiveState>>,
     doc_row_addrs: &mut Vec<u64>,
     live_mask: &mut LiveRowMask,
 ) -> Result<()> {
@@ -505,13 +540,17 @@ async fn read_segment_row_addrs(
             )));
         }
 
-        for &raw_addr in row_addrs.values().iter() {
-            let addr = RowAddress::from(raw_addr);
-            let is_live = frag_live_map
-                .get(&addr.fragment_id())
-                .is_some_and(|state| state.is_live(addr.row_offset()));
-            doc_row_addrs.push(raw_addr);
-            live_mask.push(is_live);
+        if let Some(live_map) = frag_live_map {
+            for &raw_addr in row_addrs.values().iter() {
+                let addr = RowAddress::from(raw_addr);
+                let is_live = live_map
+                    .get(&addr.fragment_id())
+                    .is_some_and(|state| state.is_live(addr.row_offset()));
+                doc_row_addrs.push(raw_addr);
+                live_mask.push(is_live);
+            }
+        } else {
+            doc_row_addrs.extend_from_slice(row_addrs.values().as_ref());
         }
 
         start = end;
