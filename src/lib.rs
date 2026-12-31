@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 pub mod index;
 pub mod output;
+pub mod runner;
 
 pub use cluster::{
     cluster_minhash_index, cluster_minhash_index_with_policy, project_candidate_metadata,
@@ -29,3 +30,4 @@ pub use index::{
     FetchedSignatures, LiveRowMask, LocatedMinHashIndex, MinHashSegment, DEFAULT_BAND_BATCH_ROWS,
 };
 pub use output::{build_decision_batch_reader, DecisionBatchReader};
+pub use runner::{LanceDedupOutput, LanceDedupStats, LanceTextDeduplicator, MinHashIndexSummary};
