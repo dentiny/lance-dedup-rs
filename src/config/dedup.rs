@@ -30,8 +30,6 @@ pub enum PartialCoveragePolicy {
 /// MinHash LSH scalar index.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LanceDedupConfig {
-    /// Lance dataset URI (local path, `s3://`, `oci://`, etc.).
-    pub dataset_uri: String,
     /// Name of the text column carrying a pre-built MinHash LSH scalar index.
     pub text_column: String,
     /// Built-in winner-election policy governing representative survival within each cluster.
@@ -65,11 +63,10 @@ pub struct LanceDedupConfig {
 }
 
 impl LanceDedupConfig {
-    /// Creates a fail-closed default configuration targeting `text_column` in `dataset_uri`.
+    /// Creates a fail-closed default configuration targeting `text_column`.
     #[inline]
-    pub fn new(dataset_uri: impl Into<String>, text_column: impl Into<String>) -> Self {
+    pub fn new(text_column: impl Into<String>) -> Self {
         Self {
-            dataset_uri: dataset_uri.into(),
             text_column: text_column.into(),
             policy: BuiltInPolicy::LowestId,
             quality_column: None,
@@ -148,12 +145,6 @@ impl LanceDedupConfig {
 
     /// Validates all pipeline and output configuration invariants (fail-closed).
     pub fn validate(&self) -> Result<()> {
-        if self.dataset_uri.trim().is_empty() {
-            return Err(LanceDedupError::invalid_config(
-                "dataset_uri must not be empty",
-            ));
-        }
-
         validate_column_name("text_column", &self.text_column)?;
 
         if let Some(ref col) = self.quality_column {
@@ -220,14 +211,14 @@ mod tests {
         assert_gt!(DEFAULT_MAX_BUCKET_SIZE, 0);
         assert_gt!(DEFAULT_PARALLEL_THRESHOLD, 0);
 
-        let base = LanceDedupConfig::new("/tmp/corpus.lance", "text");
+        let base = LanceDedupConfig::new("text");
         assert_eq!(base.policy, BuiltInPolicy::LowestId);
         assert_eq!(base.coverage_policy, PartialCoveragePolicy::Fail);
         assert_eq!(base.hot_bucket_policy, HotBucketPolicy::Truncate);
         assert_eq!(base.max_bucket_size, Some(DEFAULT_MAX_BUCKET_SIZE));
         base.validate().expect("default config valid");
 
-        let full = LanceDedupConfig::new("s3://bucket/corpus.lance", "text")
+        let full = LanceDedupConfig::new("text")
             .with_policy(BuiltInPolicy::HighestQuality)
             .with_quality_column("quality_score")
             .with_text_len_column("text_len")
@@ -255,48 +246,45 @@ mod tests {
 
     #[test]
     fn config_validation_rejects_invalid_inputs_and_thresholds() {
-        assert!(LanceDedupConfig::new("", "text").validate().is_err());
-        assert!(LanceDedupConfig::new("   ", "text").validate().is_err());
-        assert!(LanceDedupConfig::new("/tmp/ds", "").validate().is_err());
-        assert!(LanceDedupConfig::new("/tmp/ds", "_rowaddr")
-            .validate()
-            .is_err());
+        assert!(LanceDedupConfig::new("").validate().is_err());
+        assert!(LanceDedupConfig::new("   ").validate().is_err());
+        assert!(LanceDedupConfig::new("_rowaddr").validate().is_err());
 
         // HighestQuality requires a quality column.
-        assert!(LanceDedupConfig::new("/tmp/ds", "text")
+        assert!(LanceDedupConfig::new("text")
             .with_policy(BuiltInPolicy::HighestQuality)
             .validate()
             .is_err());
-        assert!(LanceDedupConfig::new("/tmp/ds", "text")
+        assert!(LanceDedupConfig::new("text")
             .with_policy(BuiltInPolicy::HighestQuality)
             .with_quality_column("   ")
             .validate()
             .is_err());
-        assert!(LanceDedupConfig::new("/tmp/ds", "text")
+        assert!(LanceDedupConfig::new("text")
             .with_policy(BuiltInPolicy::LongestDoc)
             .with_text_len_column("")
             .validate()
             .is_err());
 
         // Hot-bucket cap must be > 0 when set, while None disables capping.
-        assert!(LanceDedupConfig::new("/tmp/ds", "text")
+        assert!(LanceDedupConfig::new("text")
             .with_max_bucket_size(Some(0))
             .validate()
             .is_err());
-        LanceDedupConfig::new("/tmp/ds", "text")
+        LanceDedupConfig::new("text")
             .with_max_bucket_size(None)
             .validate()
             .expect("uncapped bucket size valid");
 
         // Non-transitive rescue threshold must be finite and within [0.0, 1.0].
         for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(LanceDedupConfig::new("/tmp/ds", "text")
+            assert!(LanceDedupConfig::new("text")
                 .with_non_transitive_rescue(bad)
                 .validate()
                 .is_err());
         }
         for ok in [0.0, 0.5, 1.0] {
-            LanceDedupConfig::new("/tmp/ds", "text")
+            LanceDedupConfig::new("text")
                 .with_non_transitive_rescue(ok)
                 .validate()
                 .expect("boundary rescue threshold valid");
@@ -305,19 +293,19 @@ mod tests {
 
     #[test]
     fn config_validation_rejects_output_collision_with_input_columns() {
-        assert!(LanceDedupConfig::new("/tmp/ds", "text")
+        assert!(LanceDedupConfig::new("text")
             .with_output(OutputColumnConfig::selected("text"))
             .validate()
             .is_err());
 
-        assert!(LanceDedupConfig::new("/tmp/ds", "text")
+        assert!(LanceDedupConfig::new("text")
             .with_policy(BuiltInPolicy::HighestQuality)
             .with_quality_column("score")
             .with_output(OutputColumnConfig::selected("selected").with_cluster_id_column("score"))
             .validate()
             .is_err());
 
-        assert!(LanceDedupConfig::new("/tmp/ds", "text")
+        assert!(LanceDedupConfig::new("text")
             .with_text_len_column("doc_bytes")
             .with_output(
                 OutputColumnConfig::selected("selected").with_hygiene_pass_column("doc_bytes"),
