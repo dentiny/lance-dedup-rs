@@ -1,64 +1,28 @@
-//! End-to-end deduplication pipeline configuration for Lance MinHash LSH indexes.
+//! Top-level deduplication pipeline configuration composed of stage-focused sub-configs.
 
-use corpus_dedup_core::BuiltInPolicy;
-use corpus_dedup_fuzzy::HotBucketPolicy;
 use serde::{Deserialize, Serialize};
 
-use crate::config::output::{validate_column_name, OutputColumnConfig};
+use crate::config::cluster::ClusterConfig;
+use crate::config::index::IndexConfig;
+use crate::config::output::OutputColumnConfig;
+use crate::config::winner::WinnerConfig;
 use crate::error::{LanceDedupError, Result};
 
-/// Default safety cap on active documents per LSH bucket before hot-bucket handling triggers.
-pub const DEFAULT_MAX_BUCKET_SIZE: usize = corpus_dedup_fuzzy::lsh::config::DEFAULT_MAX_BUCKET_SIZE;
-
-/// Default minimum document count before switching from serial to parallel Rayon execution.
-pub const DEFAULT_PARALLEL_THRESHOLD: usize = 1_024;
-
-/// Policy governing active dataset fragments that are not covered by the MinHash LSH index.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PartialCoveragePolicy {
-    /// Fail closed with [`LanceDedupError::UncoveredFragments`] if any active fragment is missing
-    /// from the MinHash LSH index.
-    #[default]
-    Fail,
-    /// Deduplicate indexed fragments and conservatively keep uncovered rows as surviving
-    /// singletons (`is_selected = true`).
-    KeepUncovered,
-}
-
-/// Configuration for zero-rehash corpus deduplication directly over a Lance dataset's pre-built
-/// MinHash LSH scalar index.
+/// End-to-end configuration for zero-rehash corpus deduplication directly over a Lance dataset's
+/// pre-built MinHash LSH scalar index.
+///
+/// Decoupled from any specific dataset handle or URI so the same validated configuration can be
+/// reused across datasets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LanceDedupConfig {
-    /// Name of the text column carrying a pre-built MinHash LSH scalar index.
-    pub text_column: String,
-    /// Built-in winner-election policy governing representative survival within each cluster.
-    pub policy: BuiltInPolicy,
-    /// Quality score column projected lazily for [`BuiltInPolicy::HighestQuality`].
-    pub quality_column: Option<String>,
-    /// Optional precomputed document-length column projected lazily for
-    /// [`BuiltInPolicy::LongestDoc`].
-    ///
-    /// When `None` under [`BuiltInPolicy::LongestDoc`], byte lengths are computed on demand from
-    /// [`Self::text_column`] only for multi-document candidate clusters.
-    pub text_len_column: Option<String>,
-    /// Optional upper bound on active documents per LSH bucket before [`Self::hot_bucket_policy`]
-    /// triggers.
-    pub max_bucket_size: Option<usize>,
-    /// Handling strategy when an LSH bucket exceeds [`Self::max_bucket_size`].
-    pub hot_bucket_policy: HotBucketPolicy,
-    /// Optional minimum `u16`-signature estimated Jaccard threshold for non-transitive rescue.
-    ///
-    /// When `Some(threshold)`, members of multi-document clusters whose estimated Jaccard against
-    /// elected cluster representatives falls below `threshold` are rescued back to surviving
-    /// representatives, preventing false `A ≈ B, B ≈ C` transitive chains.
-    pub non_transitive_rescue_threshold: Option<f64>,
-    /// Policy governing dataset fragments not covered by the MinHash LSH index.
-    pub coverage_policy: PartialCoveragePolicy,
-    /// Minimum document count before using parallel DSU and cluster processing.
-    pub parallel_threshold: usize,
-    /// Output column schema, polarity, conflict policy, branch isolation, and selection view
-    /// options.
+    /// Stage 1: target indexed text column and fragment coverage policy.
+    pub index: IndexConfig,
+    /// Stage 2 & 3: hot-bucket protection, non-transitive rescue, and DSU parallelism.
+    pub cluster: ClusterConfig,
+    /// Stage 3: winner-election policy and lazy metadata projection columns.
+    pub winner: WinnerConfig,
+    /// Stage 4: non-destructive output column schema, polarity, branch isolation, and selection
+    /// view options.
     pub output: OutputColumnConfig,
 }
 
@@ -67,119 +31,51 @@ impl LanceDedupConfig {
     #[inline]
     pub fn new(text_column: impl Into<String>) -> Self {
         Self {
-            text_column: text_column.into(),
-            policy: BuiltInPolicy::LowestId,
-            quality_column: None,
-            text_len_column: None,
-            max_bucket_size: Some(DEFAULT_MAX_BUCKET_SIZE),
-            hot_bucket_policy: HotBucketPolicy::Truncate,
-            non_transitive_rescue_threshold: None,
-            coverage_policy: PartialCoveragePolicy::Fail,
-            parallel_threshold: DEFAULT_PARALLEL_THRESHOLD,
+            index: IndexConfig::new(text_column),
+            cluster: ClusterConfig::default(),
+            winner: WinnerConfig::default(),
             output: OutputColumnConfig::default(),
         }
     }
 
-    /// Sets the built-in winner-election policy.
+    /// Replaces the Stage 1 index discovery and coverage configuration.
     #[inline]
-    pub fn with_policy(mut self, policy: BuiltInPolicy) -> Self {
-        self.policy = policy;
+    pub fn with_index(mut self, index: IndexConfig) -> Self {
+        self.index = index;
         self
     }
 
-    /// Sets the quality score column used by [`BuiltInPolicy::HighestQuality`].
+    /// Replaces the Stage 2 & 3 clustering and non-transitive rescue configuration.
     #[inline]
-    pub fn with_quality_column(mut self, column: impl Into<String>) -> Self {
-        self.quality_column = Some(column.into());
+    pub fn with_cluster(mut self, cluster: ClusterConfig) -> Self {
+        self.cluster = cluster;
         self
     }
 
-    /// Sets an optional precomputed text-length column used by [`BuiltInPolicy::LongestDoc`].
+    /// Replaces the Stage 3 winner-election and metadata projection configuration.
     #[inline]
-    pub fn with_text_len_column(mut self, column: impl Into<String>) -> Self {
-        self.text_len_column = Some(column.into());
+    pub fn with_winner(mut self, winner: WinnerConfig) -> Self {
+        self.winner = winner;
         self
     }
 
-    /// Sets an upper bound on documents per LSH bucket (`None` disables capping).
-    #[inline]
-    pub fn with_max_bucket_size(mut self, max_bucket_size: Option<usize>) -> Self {
-        self.max_bucket_size = max_bucket_size;
-        self
-    }
-
-    /// Sets the hot-bucket policy applied when a bucket exceeds [`Self::max_bucket_size`].
-    #[inline]
-    pub fn with_hot_bucket_policy(mut self, policy: HotBucketPolicy) -> Self {
-        self.hot_bucket_policy = policy;
-        self
-    }
-
-    /// Enables `u16`-signature non-transitive rescue with minimum estimated Jaccard `min_jaccard`.
-    #[inline]
-    pub fn with_non_transitive_rescue(mut self, min_jaccard: f64) -> Self {
-        self.non_transitive_rescue_threshold = Some(min_jaccard);
-        self
-    }
-
-    /// Sets the policy applied when some active fragments are uncovered by the MinHash LSH index.
-    #[inline]
-    pub fn with_coverage_policy(mut self, policy: PartialCoveragePolicy) -> Self {
-        self.coverage_policy = policy;
-        self
-    }
-
-    /// Sets the minimum document count for parallel execution.
-    #[inline]
-    pub fn with_parallel_threshold(mut self, parallel_threshold: usize) -> Self {
-        self.parallel_threshold = parallel_threshold;
-        self
-    }
-
-    /// Replaces the output column configuration.
+    /// Replaces the Stage 4 output column emission configuration.
     #[inline]
     pub fn with_output(mut self, output: OutputColumnConfig) -> Self {
         self.output = output;
         self
     }
 
-    /// Validates all pipeline and output configuration invariants (fail-closed).
+    /// Validates every sub-configuration and cross-stage column invariants (fail-closed).
     pub fn validate(&self) -> Result<()> {
-        validate_column_name("text_column", &self.text_column)?;
-
-        if let Some(ref col) = self.quality_column {
-            validate_column_name("quality_column", col)?;
-        }
-        if self.policy == BuiltInPolicy::HighestQuality && self.quality_column.is_none() {
-            return Err(LanceDedupError::invalid_config(
-                "quality_column must be set when policy is highest_quality",
-            ));
-        }
-
-        if let Some(ref col) = self.text_len_column {
-            validate_column_name("text_len_column", col)?;
-        }
-
-        if matches!(self.max_bucket_size, Some(0)) {
-            return Err(LanceDedupError::invalid_config(
-                "max_bucket_size must be > 0 when set",
-            ));
-        }
-
-        if let Some(threshold) = self.non_transitive_rescue_threshold {
-            if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
-                return Err(LanceDedupError::invalid_config(format!(
-                    "non_transitive_rescue_threshold must be finite and in [0, 1], got {threshold}"
-                )));
-            }
-        }
-
+        self.index.validate()?;
+        self.cluster.validate()?;
+        self.winner.validate()?;
         self.output.validate()?;
 
-        let input_columns: Vec<&str> = std::iter::once(self.text_column.as_str())
-            .chain(self.quality_column.as_deref())
-            .chain(self.text_len_column.as_deref())
-            .collect();
+        let mut input_columns = Vec::with_capacity(3);
+        input_columns.push(self.index.text_column.as_str());
+        input_columns.extend(self.winner.projected_columns());
 
         for target in self.output.all_target_columns() {
             if input_columns.contains(&target) {
@@ -197,36 +93,38 @@ impl LanceDedupConfig {
 mod tests {
     use corpus_dedup_core::BuiltInPolicy;
     use corpus_dedup_fuzzy::HotBucketPolicy;
-    use more_asserts::assert_gt;
 
     use crate::config::{
-        ColumnConflictPolicy, OutputColumnConfig, PartialCoveragePolicy, DEFAULT_MAX_BUCKET_SIZE,
-        DEFAULT_PARALLEL_THRESHOLD,
+        ClusterConfig, ColumnConflictPolicy, IndexConfig, OutputColumnConfig,
+        PartialCoveragePolicy, WinnerConfig, DEFAULT_MAX_BUCKET_SIZE,
     };
 
     use super::LanceDedupConfig;
 
     #[test]
-    fn default_config_and_full_builder_validate_and_roundtrip_json() {
-        assert_gt!(DEFAULT_MAX_BUCKET_SIZE, 0);
-        assert_gt!(DEFAULT_PARALLEL_THRESHOLD, 0);
-
+    fn default_and_composed_config_validate_and_roundtrip_json() {
         let base = LanceDedupConfig::new("text");
-        assert_eq!(base.policy, BuiltInPolicy::LowestId);
-        assert_eq!(base.coverage_policy, PartialCoveragePolicy::Fail);
-        assert_eq!(base.hot_bucket_policy, HotBucketPolicy::Truncate);
-        assert_eq!(base.max_bucket_size, Some(DEFAULT_MAX_BUCKET_SIZE));
+        assert_eq!(base.index.text_column, "text");
+        assert_eq!(base.index.coverage_policy, PartialCoveragePolicy::Fail);
+        assert_eq!(base.cluster.max_bucket_size, Some(DEFAULT_MAX_BUCKET_SIZE));
+        assert_eq!(base.cluster.hot_bucket_policy, HotBucketPolicy::Truncate);
+        assert_eq!(base.winner.policy, BuiltInPolicy::LowestId);
         base.validate().expect("default config valid");
 
         let full = LanceDedupConfig::new("text")
-            .with_policy(BuiltInPolicy::HighestQuality)
-            .with_quality_column("quality_score")
-            .with_text_len_column("text_len")
-            .with_max_bucket_size(Some(2_048))
-            .with_hot_bucket_policy(HotBucketPolicy::Skip)
-            .with_non_transitive_rescue(0.75)
-            .with_coverage_policy(PartialCoveragePolicy::KeepUncovered)
-            .with_parallel_threshold(512)
+            .with_index(
+                IndexConfig::new("text").with_coverage_policy(PartialCoveragePolicy::KeepUncovered),
+            )
+            .with_cluster(
+                ClusterConfig::new()
+                    .with_max_bucket_size(Some(2_048))
+                    .with_hot_bucket_policy(HotBucketPolicy::Skip)
+                    .with_non_transitive_rescue(0.75)
+                    .with_parallel_threshold(512),
+            )
+            .with_winner(
+                WinnerConfig::highest_quality("quality_score").with_text_len_column("text_len"),
+            )
             .with_output(
                 OutputColumnConfig::selected("selected")
                     .with_cluster_id_column("cluster_id")
@@ -236,7 +134,7 @@ mod tests {
                     .with_bitmap_index(true),
             );
 
-        full.validate().expect("full config valid");
+        full.validate().expect("full composed config valid");
 
         let json = serde_json::to_string(&full).expect("serialize LanceDedupConfig");
         let decoded: LanceDedupConfig =
@@ -245,68 +143,34 @@ mod tests {
     }
 
     #[test]
-    fn config_validation_rejects_invalid_inputs_and_thresholds() {
+    fn composed_config_propagates_subconfig_errors_and_rejects_cross_stage_collisions() {
+        // Sub-config error propagation.
         assert!(LanceDedupConfig::new("").validate().is_err());
-        assert!(LanceDedupConfig::new("   ").validate().is_err());
-        assert!(LanceDedupConfig::new("_rowaddr").validate().is_err());
-
-        // HighestQuality requires a quality column.
         assert!(LanceDedupConfig::new("text")
-            .with_policy(BuiltInPolicy::HighestQuality)
+            .with_cluster(ClusterConfig::new().with_max_bucket_size(Some(0)))
             .validate()
             .is_err());
         assert!(LanceDedupConfig::new("text")
-            .with_policy(BuiltInPolicy::HighestQuality)
-            .with_quality_column("   ")
+            .with_winner(WinnerConfig::default().with_policy(BuiltInPolicy::HighestQuality))
             .validate()
             .is_err());
         assert!(LanceDedupConfig::new("text")
-            .with_policy(BuiltInPolicy::LongestDoc)
-            .with_text_len_column("")
+            .with_output(OutputColumnConfig::selected(""))
             .validate()
             .is_err());
 
-        // Hot-bucket cap must be > 0 when set, while None disables capping.
-        assert!(LanceDedupConfig::new("text")
-            .with_max_bucket_size(Some(0))
-            .validate()
-            .is_err());
-        LanceDedupConfig::new("text")
-            .with_max_bucket_size(None)
-            .validate()
-            .expect("uncapped bucket size valid");
-
-        // Non-transitive rescue threshold must be finite and within [0.0, 1.0].
-        for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(LanceDedupConfig::new("text")
-                .with_non_transitive_rescue(bad)
-                .validate()
-                .is_err());
-        }
-        for ok in [0.0, 0.5, 1.0] {
-            LanceDedupConfig::new("text")
-                .with_non_transitive_rescue(ok)
-                .validate()
-                .expect("boundary rescue threshold valid");
-        }
-    }
-
-    #[test]
-    fn config_validation_rejects_output_collision_with_input_columns() {
+        // Cross-stage input/output column collisions.
         assert!(LanceDedupConfig::new("text")
             .with_output(OutputColumnConfig::selected("text"))
             .validate()
             .is_err());
-
         assert!(LanceDedupConfig::new("text")
-            .with_policy(BuiltInPolicy::HighestQuality)
-            .with_quality_column("score")
+            .with_winner(WinnerConfig::highest_quality("score"))
             .with_output(OutputColumnConfig::selected("selected").with_cluster_id_column("score"))
             .validate()
             .is_err());
-
         assert!(LanceDedupConfig::new("text")
-            .with_text_len_column("doc_bytes")
+            .with_winner(WinnerConfig::longest_doc().with_text_len_column("doc_bytes"))
             .with_output(
                 OutputColumnConfig::selected("selected").with_hygiene_pass_column("doc_bytes"),
             )

@@ -10,9 +10,9 @@ pub mod config;
 pub mod error;
 
 pub use config::{
-    ColumnConflictPolicy, EmitPolarity, LanceDedupConfig, OutputColumnConfig,
-    PartialCoveragePolicy, DEFAULT_MAX_BUCKET_SIZE, DEFAULT_PARALLEL_THRESHOLD,
-    DEFAULT_SELECTED_COLUMN,
+    ClusterConfig, ColumnConflictPolicy, EmitPolarity, IndexConfig, LanceDedupConfig,
+    OutputColumnConfig, PartialCoveragePolicy, WinnerConfig, DEFAULT_MAX_BUCKET_SIZE,
+    DEFAULT_PARALLEL_THRESHOLD, DEFAULT_SELECTED_COLUMN,
 };
 pub use corpus_dedup_core as core;
 pub use corpus_dedup_fuzzy as fuzzy;
