@@ -77,6 +77,16 @@ impl FetchedSignatures {
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_pairs(num_hashes: usize, entries: &[(u32, &[u16])]) -> Self {
+        let mut fetched = Self::with_capacity(num_hashes, entries.len());
+        for &(doc_idx, sig) in entries {
+            assert_eq!(sig.len(), num_hashes);
+            fetched.insert(doc_idx, sig);
+        }
+        fetched
+    }
 }
 
 /// Estimates Jaccard similarity between two Lance `u16` MinHash signatures as `matches / k`.
