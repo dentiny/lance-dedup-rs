@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod config;
 pub mod error;
 pub mod index;
+pub mod writer;
 
 pub use cluster::{
     cluster_minhash_index, cluster_minhash_index_with_policy, project_candidate_metadata,
@@ -26,4 +27,8 @@ pub use error::{LanceDedupError, Result};
 pub use index::{
     estimate_jaccard_u16, fetch_signatures, locate_minhash_index, BandPosting, BandsMergeReader,
     FetchedSignatures, LiveRowMask, LocatedMinHashIndex, MinHashSegment, DEFAULT_BAND_BATCH_ROWS,
+};
+pub use writer::{
+    build_decision_batch_reader, emit_dedup_columns, write_selection_view, DecisionBatchReader,
+    EmitResult, SelectionViewReceipt, SelectionViewResult, DEFAULT_EMIT_BATCH_ROWS,
 };
