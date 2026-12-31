@@ -1,0 +1,10 @@
+//! Zero-rehash corpus deduplication directly over Lance MinHash LSH scalar indexes.
+//!
+//! `lance-dedup-rs` consumes pre-built Lance MinHash LSH index files (`bands.lance` and
+//! `signatures.lance`), clusters duplicates via star-graph edges and lock-free Union-Find
+//! from [`corpus_dedup_fuzzy`], elects surviving representatives via
+//! [`corpus_dedup_core::WinnerPolicy`], and emits non-destructive tagging columns back
+//! onto the Lance dataset without rewriting text payloads.
+
+pub use corpus_dedup_core as core;
+pub use corpus_dedup_fuzzy as fuzzy;
