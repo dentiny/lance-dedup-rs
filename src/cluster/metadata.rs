@@ -129,10 +129,11 @@ pub async fn project_candidate_metadata(
             ))
         })?;
         let addr = RowAddress::from(row_addr);
-        by_fragment
-            .entry(addr.fragment_id())
-            .or_default()
-            .push((addr.row_offset(), global_idx, row_addr));
+        by_fragment.entry(addr.fragment_id()).or_default().push((
+            addr.row_offset(),
+            global_idx,
+            row_addr,
+        ));
     }
 
     for (frag_id, mut entries) in by_fragment {

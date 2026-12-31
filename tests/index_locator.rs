@@ -106,7 +106,10 @@ async fn locate_validates_segments_live_mask_fast_path_and_partial_coverage() {
 
     for global_idx in 0..10_u32 {
         assert!(located.is_live(global_idx));
-        assert_eq!(located.resolve_global_doc(global_idx), Some((0, global_idx)));
+        assert_eq!(
+            located.resolve_global_doc(global_idx),
+            Some((0, global_idx))
+        );
         assert_eq!(located.global_doc_idx(0, global_idx), Some(global_idx));
     }
 

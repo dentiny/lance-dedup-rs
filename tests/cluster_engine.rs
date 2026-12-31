@@ -118,11 +118,7 @@ async fn cluster_supports_lowest_id_highest_quality_and_longest_doc_and_never_el
     .expect("cluster LowestId");
     assert_eq!(low_res.stats.selected_docs, 2);
     assert_eq!(low_res.stats.duplicate_docs, 2);
-    let low_by_id: HashMap<DocId, _> = low_res
-        .decisions
-        .iter()
-        .map(|d| (d.doc_id, *d))
-        .collect();
+    let low_by_id: HashMap<DocId, _> = low_res.decisions.iter().map(|d| (d.doc_id, *d)).collect();
     assert!(!low_by_id[&addr_of(0)].is_duplicate);
     assert!(low_by_id[&addr_of(1)].is_duplicate);
     assert_eq!(low_by_id[&addr_of(1)].duplicate_of, Some(addr_of(0)));
@@ -139,11 +135,7 @@ async fn cluster_supports_lowest_id_highest_quality_and_longest_doc_and_never_el
     )
     .await
     .expect("cluster HighestQuality");
-    let qual_by_id: HashMap<DocId, _> = qual_res
-        .decisions
-        .iter()
-        .map(|d| (d.doc_id, *d))
-        .collect();
+    let qual_by_id: HashMap<DocId, _> = qual_res.decisions.iter().map(|d| (d.doc_id, *d)).collect();
     assert!(!qual_by_id[&addr_of(1)].is_duplicate);
     assert_eq!(qual_by_id[&addr_of(0)].duplicate_of, Some(addr_of(1)));
     assert_eq!(qual_by_id[&addr_of(2)].duplicate_of, Some(addr_of(1)));
@@ -153,15 +145,11 @@ async fn cluster_supports_lowest_id_highest_quality_and_longest_doc_and_never_el
         WinnerConfig::longest_doc(),
         WinnerConfig::longest_doc().with_text_len_column("text_len"),
     ] {
-        let len_res =
-            cluster_minhash_index(&dataset, &located, &ClusterConfig::new(), &winner_cfg)
-                .await
-                .expect("cluster LongestDoc");
-        let len_by_id: HashMap<DocId, _> = len_res
-            .decisions
-            .iter()
-            .map(|d| (d.doc_id, *d))
-            .collect();
+        let len_res = cluster_minhash_index(&dataset, &located, &ClusterConfig::new(), &winner_cfg)
+            .await
+            .expect("cluster LongestDoc");
+        let len_by_id: HashMap<DocId, _> =
+            len_res.decisions.iter().map(|d| (d.doc_id, *d)).collect();
         assert!(!len_by_id[&addr_of(2)].is_duplicate);
         assert_eq!(len_by_id[&addr_of(0)].duplicate_of, Some(addr_of(2)));
         assert_eq!(len_by_id[&addr_of(1)].duplicate_of, Some(addr_of(2)));
@@ -169,7 +157,10 @@ async fn cluster_supports_lowest_id_highest_quality_and_longest_doc_and_never_el
 
     // 4. Delete row 1 (the former HighestQuality winner): row 1 MUST NOT win or appear;
     //    row 2 (score 0.70) must win among surviving live docs {0, 2}.
-    dataset.delete("id = 1").await.expect("delete highest quality doc");
+    dataset
+        .delete("id = 1")
+        .await
+        .expect("delete highest quality doc");
     let located_after_del = locate_minhash_index(&dataset, &IndexConfig::new("text"))
         .await
         .expect("locate after delete");
@@ -186,11 +177,7 @@ async fn cluster_supports_lowest_id_highest_quality_and_longest_doc_and_never_el
     assert_eq!(del_res.stats.selected_docs, 2);
     assert_eq!(del_res.stats.duplicate_docs, 1);
 
-    let del_by_id: HashMap<DocId, _> = del_res
-        .decisions
-        .iter()
-        .map(|d| (d.doc_id, *d))
-        .collect();
+    let del_by_id: HashMap<DocId, _> = del_res.decisions.iter().map(|d| (d.doc_id, *d)).collect();
     assert!(!del_by_id.contains_key(&addr_of(1)));
     assert!(!del_by_id[&addr_of(2)].is_duplicate);
     assert!(del_by_id[&addr_of(0)].is_duplicate);
@@ -204,15 +191,24 @@ async fn cluster_deduplicates_across_multiple_segments_and_supports_hot_bucket_s
     let uri = dir.path().to_str().expect("utf8 path");
 
     let dup = "distributed streaming merge combines sorted minhash lsh bands across lance segments";
-    let unique_a = "renaissance florentine fresco techniques using wet lime plaster and mineral pigments";
-    let unique_b = "deep ocean hydrothermal vent ecosystems powered by chemosynthetic sulfur bacteria";
+    let unique_a =
+        "renaissance florentine fresco techniques using wet lime plaster and mineral pigments";
+    let unique_b =
+        "deep ocean hydrothermal vent ecosystems powered by chemosynthetic sulfur bacteria";
 
-    write_batch(uri, build_rich_batch(&[(0, dup, 0.2), (1, unique_a, 0.5)]), WriteMode::Create)
-        .await;
-    write_batch(uri, build_rich_batch(&[(2, dup, 0.9), (3, unique_b, 0.5)]), WriteMode::Append)
-        .await;
-    let mut dataset =
-        write_batch(uri, build_rich_batch(&[(4, dup, 0.6)]), WriteMode::Append).await;
+    write_batch(
+        uri,
+        build_rich_batch(&[(0, dup, 0.2), (1, unique_a, 0.5)]),
+        WriteMode::Create,
+    )
+    .await;
+    write_batch(
+        uri,
+        build_rich_batch(&[(2, dup, 0.9), (3, unique_b, 0.5)]),
+        WriteMode::Append,
+    )
+    .await;
+    let mut dataset = write_batch(uri, build_rich_batch(&[(4, dup, 0.6)]), WriteMode::Append).await;
 
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 3);
@@ -294,11 +290,7 @@ async fn cluster_u16_non_transitive_rescue_breaks_real_a_b_c_chain() {
     let doc_b = make_tokens(10, 34);
     let doc_c = make_tokens(22, 46);
 
-    let batch = build_rich_batch(&[
-        (0, &doc_a, 0.9),
-        (1, &doc_b, 0.6),
-        (2, &doc_c, 0.3),
-    ]);
+    let batch = build_rich_batch(&[(0, &doc_a, 0.9), (1, &doc_b, 0.6), (2, &doc_c, 0.3)]);
     let mut dataset = write_batch(uri, batch, WriteMode::Create).await;
     // Use 64 hashes / 64 bands (r = 1) so shared hashes reliably link A-B and B-C into one
     // connected component while u16 rescue verifies full 64-hash Jaccard against A.

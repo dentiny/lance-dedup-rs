@@ -250,7 +250,11 @@ pub async fn locate_minhash_index(
         let bands_reader = store.open_index_file(BANDS_FILENAME).await?;
         let signatures_reader = store.open_index_file(SIGNATURES_FILENAME).await?;
 
-        validate_segment_files(seg_meta.uuid, bands_reader.as_ref(), signatures_reader.as_ref())?;
+        validate_segment_files(
+            seg_meta.uuid,
+            bands_reader.as_ref(),
+            signatures_reader.as_ref(),
+        )?;
 
         let seg_num_docs = signatures_reader.num_rows();
         let seg_num_docs_u32 = u32::try_from(seg_num_docs).map_err(|_| {
